@@ -2,9 +2,9 @@
 // @name         Reelix 中英双语字幕（自动下载 + 时间轴对齐）
 // @name:en      Reelix Bilingual Subtitles (auto download + timeline sync)
 // @namespace    https://github.com/cheer4u/reelix-bilingual-subs
-// @version      1.1.0
-// @description  在 reelix.ac 观看影片/剧集时，自动下载匹配的中文字幕并与英文时间轴对齐后导入 vidcore 播放器，同时显示中英双语字幕；播放器没有英文轨时会自动下载英文字幕、校准时间轴并一并导入。
-// @description:en  Auto-download matching Chinese subtitles on reelix.ac, align their timeline to English subtitles (fixes offset and frame-rate drift), import them into the vidcore player, and show Chinese + English subtitles together. When the player has no English track, an English subtitle is downloaded, aligned and imported as the secondary track too.
+// @version      1.2.0
+// @description  在 reelix.ac 观看影片/剧集时，自动下载匹配的中文字幕并与英文时间轴对齐后导入播放器（直连或 Embed），同时显示中英双语字幕；播放器没有英文轨时会自动下载英文字幕、校准时间轴并一并导入；Embed 模式下按实测网速自动选择合适分辨率。
+// @description:en  Auto-download matching Chinese subtitles on reelix.ac (Direct and Embed players), align them to English subtitles (fixes offset and frame-rate drift), and show Chinese + English subtitles together. Downloads English subtitles when the player has none, and picks an appropriate resolution from measured network speed in Embed mode.
 // @author       cheer4u
 // @license      MIT
 // @homepageURL  https://github.com/cheer4u/reelix-bilingual-subs
@@ -12,6 +12,16 @@
 // @match        https://reelix.ac/*
 // @match        https://www.reelix.ac/*
 // @match        https://vidcore.to/*
+// @match        https://vidbolt.xyz/*
+// @match        https://*.vidbolt.xyz/*
+// @match        https://*.vidy.st/*
+// @match        https://vidrock.net/*
+// @match        https://*.vidrock.net/*
+// @match        https://vidlink.pro/*
+// @match        https://vsembed.su/*
+// @match        https://*.vsembed.su/*
+// @match        https://multiembed.mov/*
+// @match        https://streamingnow.mov/*
 // @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
@@ -122,6 +132,138 @@
         out.push(idx++ + '\n' + formatSrtTime(sm / 1000) + ' --> ' + formatSrtTime(em / 1000) + '\n' + txt + '\n');
       }
       return out.join('\n');
+    }
+
+    function formatVttTime(sec) {
+      var ms = Math.max(0, Math.round(sec * 1000));
+      var h = Math.floor(ms / 3600000); ms -= h * 3600000;
+      var m = Math.floor(ms / 60000); ms -= m * 60000;
+      var s = Math.floor(ms / 1000); ms -= s * 1000;
+      function p(n, w) { return String(n).padStart(w, '0'); }
+      return p(h, 2) + ':' + p(m, 2) + ':' + p(s, 2) + '.' + p(ms, 3);
+    }
+
+    function buildVtt(cues) {
+      var out = ['WEBVTT', ''];
+      for (var i = 0; i < cues.length; i++) {
+        var c = cues[i];
+        var sm = Math.round(c.s * 1000), em = Math.round(c.e * 1000);
+        if (!(em > sm) || em <= 0) continue;
+        if (sm < 0) sm = 0;
+        var txt = String(c.text || '').replace(/\r\n?/g, '\n').trim();
+        if (!txt) continue;
+        txt = txt.replace(/-->/g, '→');
+        out.push(formatVttTime(sm / 1000) + ' --> ' + formatVttTime(em / 1000));
+        out.push(txt);
+        out.push('');
+      }
+      return out.join('\n');
+    }
+
+    // Combine aligned Chinese cues and English reference cues into one cue list:
+    // each Chinese cue gets the best-overlapping English line appended below it; English cues
+    // without a Chinese counterpart are kept on their own.
+    function combineBilingual(zhCues, enCues) {
+      var zh = (zhCues || []).slice().sort(function (a, b) { return a.s - b.s || a.e - b.e; });
+      var en = (enCues || []).slice().sort(function (a, b) { return a.s - b.s || a.e - b.e; });
+      var used = new Array(en.length);
+      var out = [];
+      for (var i = 0; i < zh.length; i++) {
+        var z = zh[i];
+        var lo = 0, hi = en.length - 1, start = -1;
+        while (lo <= hi) {
+          var mid = (lo + hi) >> 1;
+          if (en[mid].e <= z.s + 0.05) lo = mid + 1; else { start = mid; hi = mid - 1; }
+        }
+        var best = -1, bestOv = 0;
+        for (var j = start; j >= 0 && j < en.length; j++) {
+          var e = en[j];
+          if (e.s >= z.e) break;
+          var ov = Math.min(z.e, e.e) - Math.max(z.s, e.s);
+          if (ov > bestOv) { bestOv = ov; best = j; }
+        }
+        var minOv = Math.min(0.3, 0.2 * Math.min(z.e - z.s, best >= 0 ? en[best].e - en[best].s : 0));
+        if (best >= 0 && bestOv >= minOv && bestOv > 0.05) {
+          used[best] = true;
+          out.push({ s: z.s, e: z.e, text: z.text + '\n' + en[best].text, _zh: true, _i: i });
+        } else {
+          out.push({ s: z.s, e: z.e, text: z.text, _zh: true, _i: i });
+        }
+      }
+      for (var k = 0; k < en.length; k++) {
+        if (!used[k]) out.push({ s: en[k].s, e: en[k].e, text: en[k].text, _zh: false, _i: k });
+      }
+      out.sort(function (a, b) { return (a.s - b.s) || (a.e - b.e) || ((a._zh === b._zh) ? (a._i - b._i) : (a._zh ? -1 : 1)); });
+      return out.map(function (c) { return { s: c.s, e: c.e, text: c.text }; });
+    }
+
+    // Rank TheSubtitleDB English files roughly the way the VidBolt player does: prefer
+    // complete SRT files, avoid AI-transcribed / SDH tracks, and prefer a duration fitting the video.
+    function rankTsdbEnglish(items, duration) {
+      var arr = [];
+      (items || []).forEach(function (s, idx) {
+        if (!s || !s.download_url) return;
+        var lang = String(s.language || '').toLowerCase();
+        if (lang !== 'en' && lang !== 'eng') return;
+        var fmt = String(s.format || '').toLowerCase();
+        if (fmt && fmt !== 'srt' && fmt !== 'vtt') return;
+        var name = String(s.release_name || '');
+        if (/forced/i.test(name)) return;
+        if (s.cues && s.cues < 100) return;
+        var score = Math.log10((+s.cues || 50) + 1) * 0.5;
+        score += 0.5;
+        if (s.ai_transcribed) score -= 3;
+        if (s.ai) score -= 2;
+        if (s.hearing_impaired) score -= 1.5;
+        if (duration > 0 && s.duration_s > 0) {
+          var r = s.duration_s - duration;
+          if (r > 30) score -= r / 60 * 3;
+          else if (r < -600) score -= (-r - 600) / 60 * 0.5;
+        }
+        arr.push({ item: s, idx: idx, score: score });
+      });
+      arr.sort(function (a, b) { return (b.score - a.score) || (a.idx - b.idx); });
+      return arr.map(function (x) { return x.item; });
+    }
+
+    function tsdbFileUrl(item) {
+      try {
+        var u = new URL(item.download_url);
+        u.searchParams.set('format', 'vtt');
+        u.searchParams.set('remove_watermark', 'true');
+        return u.href;
+      } catch (e) { return item.download_url || ''; }
+    }
+
+    // Choose an explicit resolution from measured bandwidth (Mbps) and the labels a player offers.
+    // Returns one of the labels, 'Auto' when available, or null when nothing should be changed.
+    function chooseQuality(speedMbps, labels) {
+      var TIERS = [[2160, 22], [1440, 12], [1080, 6.5], [720, 3], [480, 1.3], [360, 0.75]];
+      function resOf(label) {
+        var m = String(label || '').trim().match(/^(\d{3,4})p$/i);
+        if (m) return +m[1];
+        if (/^(4k|2160p|uhd)$/i.test(String(label || '').trim())) return 2160;
+        return 0;
+      }
+      var avail = [];
+      (labels || []).forEach(function (l) {
+        var r = resOf(l);
+        if (r) avail.push({ label: String(l).trim(), res: r });
+      });
+      var hasAuto = (labels || []).some(function (l) { return /^auto$/i.test(String(l).trim()); });
+      if (!(speedMbps > 0)) return hasAuto ? 'Auto' : null;
+      var eff = speedMbps * 0.7;
+      var ideal = 0;
+      for (var i = 0; i < TIERS.length; i++) if (eff >= TIERS[i][1]) { ideal = TIERS[i][0]; break; }
+      if (ideal >= 360) {
+        var best = null;
+        for (var j = 0; j < avail.length; j++) if (avail[j].res <= ideal && (!best || avail[j].res > best.res)) best = avail[j];
+        if (best) return best.label;
+      }
+      if (hasAuto) return 'Auto';
+      var lowest = null;
+      for (var k = 0; k < avail.length; k++) if (!lowest || avail[k].res < lowest.res) lowest = avail[k];
+      return lowest ? lowest.label : null;
     }
 
     function decodeBytes(buf) {
@@ -514,6 +656,11 @@
       parseSubtitle: parseSubtitle,
       formatSrtTime: formatSrtTime,
       buildSrt: buildSrt,
+      buildVtt: buildVtt,
+      combineBilingual: combineBilingual,
+      rankTsdbEnglish: rankTsdbEnglish,
+      tsdbFileUrl: tsdbFileUrl,
+      chooseQuality: chooseQuality,
       decodeBytes: decodeBytes,
       utf8Length: utf8Length,
       hashString: hashString,
@@ -538,6 +685,7 @@
   var HOST = location.hostname || '';
   var IS_REELIX = /(^|\.)reelix\.ac$/i.test(HOST);
   var IS_VIDCORE = /(^|\.)vidcore\.to$/i.test(HOST);
+  var IS_EMBED = /(^|\.)(vidbolt\.(xyz|pro|st)|vidy\.st|vidrock\.net|vidlink\.pro|vsembed\.su|multiembed\.mov|streamingnow\.mov|stellarconductornexus\.com)$/i.test(HOST);
   var uw = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
 
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -566,13 +714,16 @@
     }
     function iframeOrigin(iframe) {
       try {
-        var o = new URL(iframe.src || '', location.href).origin;
-        if (/^https:\/\/([a-z0-9-]+\.)?vidcore\.to$/i.test(o)) return o;
+        var u = new URL(iframe.src || '', location.href);
+        if (u.protocol === 'https:') return u.origin;
       } catch (e) {}
       return 'https://vidcore.to';
     }
+    function playerIframe() {
+      return document.querySelector('#reel-player') || document.querySelector('iframe[title^="Player for"]');
+    }
     function sendMeta() {
-      var iframe = document.querySelector('#reel-player');
+      var iframe = playerIframe();
       var meta = readMeta();
       if (!iframe || !iframe.contentWindow || !meta) return;
       try {
@@ -580,14 +731,15 @@
       } catch (e) {}
     }
     function onMsg(e) {
-      if (!/^https:\/\/([a-z0-9-]+\.)?vidcore\.to$/i.test(String((e && e.origin) || ''))) return;
       var d = e.data;
       if (!d || d.channel !== CH || d.kind !== 'need-meta') return;
+      var iframe = playerIframe();
+      if (iframe && e.source && iframe.contentWindow && e.source !== iframe.contentWindow) return;
       sendMeta();
     }
     try { uw.addEventListener('message', onMsg); } catch (e) { window.addEventListener('message', onMsg); }
     function start() {
-      var iframe = document.querySelector('#reel-player');
+      var iframe = playerIframe();
       if (iframe) iframe.addEventListener('load', function () { sendMeta(); setTimeout(sendMeta, 250); setTimeout(sendMeta, 1000); });
       sendMeta();
       var lastHref = location.href;
@@ -1638,9 +1790,910 @@
     setInterval(onLocationMaybeChanged, 500);
   }
 
+  // ---------------------------------------------------------------------
+  //  Embed players (VidBolt / Vidy / VidLink / ...): bilingual subtitle track + speed-based quality
+  // ---------------------------------------------------------------------
+  function initEmbed() {
+    var perf = (uw && uw.performance) || performance;
+    var state = {
+      meta: null, parsed: null, running: false, activeKey: null, lastDoneKey: null,
+      runToken: 0, force: false, auto: true,
+      panel: null, panelState: null, panelHidden: false, hideTimer: null, action: null,
+      trackHash: '', trackBlobUrl: '', trackVideo: null, guardTimer: null,
+      mediaUrls: [], mediaSet: new Set(), lastSpeed: 0,
+      quality: { appliedKey: '', busyKey: '', info: '' },
+    };
+    try { state.auto = GM_getValue('rsubs:auto', true) !== false; } catch (e) {}
+
+    function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+    function hostOf(u) { try { return new URL(u).hostname; } catch (e) { return '?'; } }
+    function waitFor(fn, timeout, step) {
+      var t0 = Date.now();
+      timeout = timeout || 5000; step = step || 120;
+      return (async function () {
+        while (Date.now() - t0 < timeout) {
+          var v;
+          try { v = fn(); } catch (e) { v = null; }
+          if (v) return v;
+          await sleep(step);
+        }
+        return null;
+      })();
+    }
+    function getVideo() {
+      var list = [].slice.call(document.querySelectorAll('video'));
+      if (!list.length) return null;
+      list.sort(function (a, b) {
+        var ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return (rb.width * rb.height) - (ra.width * ra.height);
+      });
+      return list[0];
+    }
+    function videoDuration() {
+      var v = getVideo();
+      return (v && isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+    }
+
+    // ---- network hooks: collect media segment URLs for bandwidth probing ----
+    function noteMedia(u) {
+      if (!u) return;
+      var abs;
+      try { abs = new URL(String(u), location.href).href; } catch (e) { return; }
+      var low = abs.toLowerCase();
+      if (/\.m3u8(\?|$)/.test(low)) return;
+      var isSeg = /\.(m4s|ts|mp4|webm|mkv)(\?|$)/.test(low) ||
+        /\/v\/main\/[^?#]+\.(png|js)(\?|$)/.test(low) ||
+        /\/audio\/[^?#]+\.(js|ts|m4s)(\?|$)/.test(low) ||
+        (/\.(png|js)(\?|$)/.test(low) && /(video|audio|stream|hls|seg|chunk)/.test(low));
+      if (!isSeg) return;
+      if (state.mediaSet.has(abs)) return;
+      state.mediaSet.add(abs);
+      state.mediaUrls.push(abs);
+      if (state.mediaUrls.length > 24) state.mediaUrls.shift();
+    }
+    function hookMedia() {
+      try {
+        var origFetch = uw.fetch;
+        if (typeof origFetch === 'function') {
+          uw.fetch = function (input, init) {
+            try { noteMedia(typeof input === 'string' ? input : (input && input.url) || String(input)); } catch (e) {}
+            return origFetch.apply(this, arguments);
+          };
+        }
+      } catch (e) {}
+      try {
+        var X = uw.XMLHttpRequest;
+        if (X && X.prototype && X.prototype.open) {
+          var origOpen = X.prototype.open;
+          X.prototype.open = function (method, url) {
+            try { noteMedia(String(url)); } catch (e) {}
+            return origOpen.apply(this, arguments);
+          };
+        }
+      } catch (e) {}
+    }
+    function listMediaCandidates() {
+      var out = [], seen = new Set();
+      function add(u) {
+        if (!u || seen.has(u)) return;
+        var low = u.toLowerCase();
+        if (/\.m3u8(\?|$)/.test(low)) return;
+        seen.add(u); out.push(u);
+      }
+      for (var i = state.mediaUrls.length - 1; i >= 0; i--) add(state.mediaUrls[i]);
+      try {
+        var ents = perf.getEntriesByType('resource');
+        for (var j = ents.length - 1; j >= 0; j--) {
+          var n = ents[j].name || '';
+          var ln = n.toLowerCase();
+          if (/\.(m4s|ts|mp4|webm)(\?|$)/.test(ln) || /\/v\/main\/[^?#]+\.(png|js)(\?|$)/.test(ln) || /\/audio\/[^?#]+\.(js|ts|m4s)(\?|$)/.test(ln)) add(n);
+        }
+      } catch (e) {}
+      // prefer video-ish, larger segments over audio
+      out.sort(function (a, b) {
+        var sa = /video|\/v\/main\//i.test(a) ? 0 : 1, sb = /video|\/v\/main\//i.test(b) ? 0 : 1;
+        return sa - sb;
+      });
+      return out.slice(0, 4);
+    }
+    function probeSegment(url, timeoutMs) {
+      return new Promise(function (resolve) {
+        var ctl = null;
+        try { ctl = new AbortController(); } catch (e) {}
+        var done = false;
+        function finish(v) { if (done) return; done = true; resolve(v); }
+        var timer = setTimeout(function () { try { ctl && ctl.abort(); } catch (e) {} finish(null); }, timeoutMs || 4500);
+        var t0 = 0, bytes = 0;
+        (async function () {
+          try {
+            t0 = performance.now();
+            var init = { headers: { Range: 'bytes=0-524287' }, cache: 'no-store', credentials: 'omit' };
+            if (ctl) init.signal = ctl.signal;
+            var res = await fetch(url, init);
+            if (!res.ok && res.status !== 206) { clearTimeout(timer); finish(null); return; }
+            var reader = (res.body && res.body.getReader) ? res.body.getReader() : null;
+            if (reader) {
+              while (bytes < 524288) {
+                var step = await reader.read();
+                if (step.done) break;
+                if (step.value && step.value.byteLength) bytes += step.value.byteLength;
+              }
+              try { reader.cancel(); } catch (e) {}
+            } else {
+              var ab = await res.arrayBuffer();
+              bytes = ab.byteLength || 0;
+            }
+            var ms = performance.now() - t0;
+            clearTimeout(timer);
+            if (bytes < 20000 || ms < 1) { finish(null); return; }
+            finish({ bytes: bytes, ms: ms, mbps: bytes * 8 / ms / 1000 });
+          } catch (e) { clearTimeout(timer); finish(null); }
+        })();
+      });
+    }
+    function gmProbeSegment(url, timeoutMs) {
+      return new Promise(function (resolve) {
+        var done = false, handle = null, t0 = 0, bytes = 0;
+        function finish(v) { if (done) return; done = true; resolve(v); }
+        var timer = setTimeout(function () { try { handle && handle.abort && handle.abort(); } catch (e) {} finish(null); }, timeoutMs || 5000);
+        try {
+          t0 = performance.now();
+          handle = GM_xmlhttpRequest({
+            method: 'GET', url: url, headers: { Range: 'bytes=0-524287' }, responseType: 'arraybuffer', timeout: timeoutMs || 5000,
+            onprogress: function (res) {
+              bytes = Math.max(bytes, +res.loaded || 0);
+              if (bytes >= 524288) {
+                try { handle && handle.abort && handle.abort(); } catch (e) {}
+                clearTimeout(timer);
+                var ms = performance.now() - t0;
+                finish(ms > 1 ? { bytes: bytes, ms: ms, mbps: bytes * 8 / ms / 1000 } : null);
+              }
+            },
+            onload: function (res) {
+              clearTimeout(timer);
+              var n = (res && res.response && res.response.byteLength) || bytes;
+              var ms = performance.now() - t0;
+              finish(n > 20000 && ms > 1 ? { bytes: n, ms: ms, mbps: n * 8 / ms / 1000 } : null);
+            },
+            onerror: function () { clearTimeout(timer); finish(null); },
+            ontimeout: function () { clearTimeout(timer); finish(null); },
+          });
+        } catch (e) { clearTimeout(timer); finish(null); }
+      });
+    }
+    async function measureSpeed(token) {
+      var cands = listMediaCandidates();
+      for (var i = 0; i < cands.length && i < 3; i++) {
+        if (token !== state.runToken) return 0;
+        var r = await probeSegment(cands[i], 4500);
+        if (!r) r = await gmProbeSegment(cands[i], 5000);
+        if (r && r.bytes >= 40000 && r.ms >= 20 && r.mbps > 0.05 && r.mbps < 2500) {
+          state.lastSpeed = r.mbps;
+          return r.mbps;
+        }
+      }
+      try {
+        var c = navigator.connection;
+        if (c && +c.downlink > 0) { state.lastSpeed = +c.downlink; return +c.downlink; }
+      } catch (e) {}
+      state.lastSpeed = 0;
+      return 0;
+    }
+
+    // ---- player-specific quality menus ----
+    function closeVbPanel() {
+      var sc = document.querySelector('.vb-scrim');
+      if (sc) { try { sc.click(); } catch (e) {} }
+    }
+    function cleanVbLabel(b) {
+      var lab = b.querySelector('.vb-label');
+      if (!lab) return (b.textContent || '').replace(/\s+/g, ' ').trim();
+      var txt = '';
+      for (var i = 0; i < lab.childNodes.length; i++) {
+        var n = lab.childNodes[i];
+        if (n.nodeType === 3) txt += n.nodeValue;
+      }
+      return txt.replace(/\s+/g, ' ').trim();
+    }
+    function findVbQualityState() {
+      var panels = document.querySelectorAll('.vb-panel[aria-label="Quality and server"]');
+      for (var i = 0; i < panels.length; i++) {
+        var panel = panels[i];
+        if (!panel.offsetParent && !panel.getClientRects().length) continue;
+        var col = panel.querySelector('.vb-col');
+        var items = col ? [].slice.call(col.querySelectorAll('button.vb-item')) : [];
+        if (items.length) {
+          return items.map(function (b) {
+            return { el: b, label: cleanVbLabel(b), checked: b.getAttribute('aria-checked') === 'true' };
+          });
+        }
+      }
+      return null;
+    }
+    async function vidboltQualityItems() {
+      var items = findVbQualityState();
+      if (items) return items;
+      var btn = document.querySelector('button[aria-label="Quality and server"]');
+      if (!btn) return null;
+      try { btn.click(); } catch (e) {}
+      await waitFor(function () { return findVbQualityState(); }, 1800, 120);
+      return findVbQualityState();
+    }
+    async function applyVidboltQuality(speed, token) {
+      var items = await vidboltQualityItems();
+      if (!items || !items.length) return null;
+      var labels = items.map(function (x) { return x.label; });
+      var target = Core.chooseQuality(speed, labels);
+      if (target) {
+        var it = items.filter(function (x) { return x.label.toLowerCase() === target.toLowerCase(); })[0];
+        if (it && !it.checked) { try { it.el.click(); } catch (e) {} await sleep(500); }
+      }
+      var now = await vidboltQualityItems();
+      var chosen = now && now.filter(function (x) { return x.checked; })[0];
+      closeVbPanel();
+      return { label: chosen ? chosen.label : (target || '自动'), items: labels };
+    }
+    // generic text-menu quality helper used by Vidy / VidLink-style players
+    function textQualityItems() {
+      var out = [];
+      var els = document.querySelectorAll('button,[role="menuitemradio"],[role="option"]');
+      for (var i = 0; i < els.length; i++) {
+        var b = els[i];
+        var txt = (b.textContent || '').replace(/\s+/g, ' ').trim();
+        if (/^Quality/i.test(txt)) continue;
+        var m = txt.match(/^(Auto|4K|\d{3,4}p)(?:\s|$)/i);
+        if (!m) continue;
+        var label = m[1];
+        if (/^\d{3,4}p$/i.test(label)) label = label.toLowerCase();
+        if (label.toLowerCase() === 'auto') label = 'Auto';
+        if (label.toLowerCase() === '4k') label = '4K';
+        // avoid nested duplicate wrappers: keep the element whose own text is just the label-ish
+        out.push({ el: b, label: label, text: txt.slice(0, 40), checked: b.getAttribute('aria-checked') === 'true' || b.getAttribute('aria-pressed') === 'true' || /\b(selected|active|is-active)\b/.test(String(b.className || '')) });
+      }
+      // dedupe labels
+      var seen = {}, uniq = [];
+      for (var j = 0; j < out.length; j++) { if (!seen[out[j].label]) { seen[out[j].label] = 1; uniq.push(out[j]); } }
+      return uniq;
+    }
+    async function applyTextQuality(speed, token, openerRe) {
+      var items = textQualityItems();
+      var opener = null;
+      var btns = document.querySelectorAll('button,[role="button"]');
+      for (var i = 0; i < btns.length; i++) {
+        var t = (btns[i].textContent || '').replace(/\s+/g, ' ').trim();
+        if (openerRe.test(t) && !/^(Auto|4K|\d{3,4}p)(?:\s|$)/i.test(t)) { opener = btns[i]; break; }
+      }
+      // open quality submenu if labels are not visible/present yet
+      if ((!items.length || items.every(function (x) { var r = x.el.getBoundingClientRect(); return !r.width || !r.height; })) && opener) {
+        try { opener.click(); } catch (e) {}
+        await sleep(450);
+        items = textQualityItems();
+      }
+      if (!items.length) return null;
+      var labels = items.map(function (x) { return x.label; });
+      var target = Core.chooseQuality(speed, labels);
+      if (!target) { try { opener && opener.click(); } catch (e) {} return null; }
+      var pick = items.filter(function (x) { return x.label.toLowerCase() === target.toLowerCase(); })[0];
+      if (!pick) return null;
+      var picked = false;
+      if (!pick.checked) {
+        try { pick.el.click(); picked = true; } catch (e) {}
+        await sleep(500);
+      }
+      // close menu if it is still open
+      try { if (opener) opener.click(); } catch (e) {}
+      return { label: target, items: labels, picked: picked };
+    }
+
+    // ---- embed subtitle track ----
+    function cleanupEmbedTrack() {
+      var old = document.getElementById('reelix-embed-track');
+      if (old && old.parentNode) { try { old.parentNode.removeChild(old); } catch (e) {} }
+      if (state.trackBlobUrl) { try { URL.revokeObjectURL(state.trackBlobUrl); } catch (e) {} state.trackBlobUrl = ''; }
+      state.trackHash = '';
+    }
+    function ensureTrackGuard() {
+      if (state.guardTimer) return;
+      state.guardTimer = setInterval(function () {
+        var trEl = document.getElementById('reelix-embed-track');
+        if (!trEl || !state.trackHash) return;
+        var v = getVideo();
+        if (v && trEl.parentNode !== v) {
+          try { for (var i = 0; i < v.textTracks.length; i++) if (v.textTracks[i].mode === 'showing') v.textTracks[i].mode = 'disabled'; } catch (e) {}
+          try { v.appendChild(trEl); } catch (e) {}
+        }
+        if (!trEl.track) return;
+        try {
+          if (trEl.track.mode !== 'showing') trEl.track.mode = 'showing';
+          if (v) {
+            for (var j = 0; j < v.textTracks.length; j++) {
+              var t = v.textTracks[j];
+              if (t !== trEl.track && t.mode === 'showing') t.mode = 'disabled';
+            }
+          }
+        } catch (e) {}
+      }, 700);
+    }
+    async function applyEmbedSubtitle(vtt, fileName, token, force) {
+      var api = { already: false, uploaded: false };
+      var video = await waitFor(getVideo, 15000, 200);
+      if (!video) throw new Error('播放器里还没有出现视频元素');
+      if (token !== state.runToken) return api;
+      var existing = document.getElementById('reelix-embed-track');
+      if (!force && state.trackHash === fileName && existing && existing.parentNode) {
+        api.already = true;
+        if (existing.track) { try { existing.track.mode = 'showing'; } catch (e) {} }
+        return api;
+      }
+      cleanupEmbedTrack();
+      try {
+        for (var i = 0; i < video.textTracks.length; i++) if (video.textTracks[i].mode === 'showing') video.textTracks[i].mode = 'disabled';
+      } catch (e) {}
+      var blob = new Blob([vtt], { type: 'text/vtt' });
+      state.trackBlobUrl = URL.createObjectURL(blob);
+      var tr = document.createElement('track');
+      tr.id = 'reelix-embed-track';
+      tr.kind = 'subtitles';
+      tr.label = 'Reelix 中英双语';
+      tr.srclang = 'zh';
+      tr.default = true;
+      tr.src = state.trackBlobUrl;
+      video.appendChild(tr);
+      await sleep(120);
+      try { tr.track.mode = 'showing'; } catch (e) {}
+      var ok = await waitFor(function () {
+        try { return tr.track && tr.track.cues && tr.track.cues.length > 0; } catch (e) { return false; }
+      }, 8000, 150);
+      if (!ok) throw new Error('双语字幕轨加载失败');
+      try { tr.track.mode = 'showing'; } catch (e) {}
+      state.trackHash = fileName;
+      state.trackVideo = video;
+      api.uploaded = true;
+      ensureTrackGuard();
+      return api;
+    }
+
+    // ---- GM helpers ----
+    function gmFetch(url, opts) {
+      opts = opts || {};
+      var headers = opts.headers || {};
+      var timeout = opts.timeout || 20000;
+      var retries = opts.retries == null ? 1 : opts.retries;
+      var binary = opts.binary !== false;
+      var attempt = 0;
+      return new Promise(function (resolve, reject) {
+        function run() {
+          attempt++;
+          var finished = false;
+          try {
+            GM_xmlhttpRequest({
+              method: 'GET', url: url, headers: headers, timeout: timeout,
+              responseType: binary ? 'arraybuffer' : 'text',
+              onload: function (res) {
+                if (finished) return;
+                if (res.status >= 200 && res.status < 300) { finished = true; resolve(res); return; }
+                finished = true;
+                var err = new Error('HTTP ' + res.status + ' @ ' + hostOf(url));
+                if ((res.status >= 500 || res.status === 429) && attempt <= retries) setTimeout(run, 450 * attempt);
+                else reject(err);
+              },
+              onerror: function () {
+                if (finished) return; finished = true;
+                if (attempt <= retries) setTimeout(run, 450 * attempt);
+                else reject(new Error('网络错误 @ ' + hostOf(url)));
+              },
+              ontimeout: function () {
+                if (finished) return; finished = true;
+                if (attempt <= retries) setTimeout(run, 450 * attempt);
+                else reject(new Error('请求超时 @ ' + hostOf(url)));
+              },
+              onabort: function () { if (finished) return; finished = true; reject(new Error('请求被取消 @ ' + hostOf(url))); },
+            });
+          } catch (e) { if (!finished) { finished = true; reject(e); } }
+        }
+        run();
+      });
+    }
+    function resToText(res) {
+      if (!res) return '';
+      if (typeof res.responseText === 'string' && res.responseText.length) return res.responseText;
+      var r = res.response;
+      if (typeof r === 'string') return r;
+      if (r instanceof ArrayBuffer) return new TextDecoder('utf-8').decode(new Uint8Array(r));
+      if (r && r.buffer instanceof ArrayBuffer) return new TextDecoder('utf-8').decode(new Uint8Array(r.buffer, r.byteOffset, r.byteLength));
+      return '';
+    }
+    function resToArrayBuffer(res) {
+      var r = res && res.response;
+      if (r instanceof ArrayBuffer) return r;
+      if (r && r.buffer instanceof ArrayBuffer) return r.buffer.slice(r.byteOffset, r.byteOffset + r.byteLength);
+      if (res && typeof res.responseText === 'string') return new TextEncoder().encode(res.responseText).buffer;
+      return new ArrayBuffer(0);
+    }
+
+    // ---- metadata ----
+    function parseEmbedLocation() {
+      var p = location.pathname || '';
+      var m = p.match(/\/(?:embed\/)?movie\/(\d+)/i);
+      if (m) return { type: 'movie', id: m[1], season: '', episode: '', key: 'movie:' + m[1] };
+      m = p.match(/\/(?:embed\/)?tv\/(\d+)\/(\d+)\/(\d+)/i);
+      if (m) return { type: 'tv', id: m[1], season: m[2], episode: m[3], key: 'tv:' + m[1] + ':' + m[2] + ':' + m[3] };
+      try {
+        var sp = new URLSearchParams(location.search || '');
+        var vid = sp.get('video_id') || sp.get('tmdb') || sp.get('id') || '';
+        var isTmdb = sp.get('tmdb') === '1' || sp.has('video_id');
+        if (vid && /^\d+$/.test(vid) && isTmdb) {
+          var s = sp.get('season') || sp.get('s') || '', e = sp.get('episode') || sp.get('e') || '';
+          if (s && e) return { type: 'tv', id: vid, season: String(s), episode: String(e), key: 'tv:' + vid + ':' + s + ':' + e };
+          return { type: 'movie', id: vid, season: '', episode: '', key: 'movie:' + vid };
+        }
+      } catch (e) {}
+      return null;
+    }
+    function normalizeMeta(m) {
+      if (!m) return null;
+      var type = String(m.type || '').toLowerCase();
+      var id = String(m.tmdbId || m.id || '');
+      if (!type || !id) return null;
+      return { type: type, tmdbId: id, title: String(m.title || ''), year: String(m.year || ''), season: String(m.season || ''), episode: String(m.episode || ''), episodeTitle: String(m.episodeTitle || '') };
+    }
+    function locFromMeta(m) {
+      if (!m) return null;
+      if (m.type === 'tv' && m.season && m.episode) return { type: 'tv', id: m.tmdbId, season: m.season, episode: m.episode, key: 'tv:' + m.tmdbId + ':' + m.season + ':' + m.episode };
+      return { type: m.type, id: m.tmdbId, season: m.season || '', episode: m.episode || '', key: m.type + ':' + m.tmdbId };
+    }
+    function metaMatches(loc) {
+      return !!(state.meta && loc && state.meta.type === loc.type && state.meta.tmdbId === loc.id);
+    }
+    function requestMeta() {
+      try { if (window.parent && window.parent !== window) window.parent.postMessage({ channel: CH, kind: 'need-meta', key: state.parsed && state.parsed.key }, '*'); } catch (e) {}
+    }
+    function onPageMessage(e) {
+      var d = e && e.data;
+      if (!d || d.channel !== CH) return;
+      var origin = String((e && e.origin) || '');
+      if (!/^https:\/\/([a-z0-9-]+\.)?reelix\.ac$/i.test(origin)) return;
+      if (d.kind !== 'meta' || !d.meta) return;
+      var m = normalizeMeta(d.meta);
+      if (!m) return;
+      state.meta = m;
+      if (!state.parsed) state.parsed = locFromMeta(m);
+      if (state.parsed && state.auto && state.lastDoneKey !== state.parsed.key && !state.running) startJob(false);
+    }
+    function loadImdbMap() { var map = null; try { map = GM_getValue('rsubs:imdbMap', null); } catch (e) {} return (map && typeof map === 'object') ? map : {}; }
+    function saveImdbMap(map) { try { GM_setValue('rsubs:imdbMap', map); } catch (e) {} }
+    async function wikidataImdb(loc) {
+      var prop = loc.type === 'movie' ? 'P4947' : 'P4983';
+      var q = 'SELECT ?imdb WHERE { ?item wdt:' + prop + ' "' + loc.id + '". ?item wdt:P345 ?imdb. }';
+      var url = 'https://query.wikidata.org/sparql?query=' + encodeURIComponent(q) + '&format=json';
+      var res = await gmFetch(url, { binary: false, timeout: 9000, retries: 0, headers: { Accept: 'application/sparql-results+json', 'User-Agent': 'ReelixBilingualSubs/1.2 (Tampermonkey userscript)' } });
+      var data = JSON.parse(resToText(res));
+      var b = (data && data.results && data.results.bindings) || [];
+      for (var i = 0; i < b.length; i++) { var v = b[i] && b[i].imdb && b[i].imdb.value; if (/^tt\d{5,}$/.test(v || '')) return v; }
+      return null;
+    }
+    function normTitle(s) { return String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
+    async function imdbSuggest(title, year, type) {
+      var clean = String(title || '').replace(/[^\p{L}\p{N} ]+/gu, ' ').replace(/\s+/g, ' ').trim();
+      if (!clean) return null;
+      var queries = [clean]; if (year) queries.push(clean + ' ' + year);
+      var nt = normTitle(title), wantSeries = type === 'tv';
+      for (var qi = 0; qi < queries.length; qi++) {
+        var url = 'https://v3.sg.media-imdb.com/suggestion/x/' + encodeURIComponent(queries[qi]) + '.json';
+        var data;
+        try { var res = await gmFetch(url, { binary: false, timeout: 9000, retries: 0, headers: { Accept: 'application/json' } }); data = JSON.parse(resToText(res)); } catch (e) { continue; }
+        var list = ((data && data.d) || []).filter(function (x) { return x && /^tt\d+$/.test(x.id || ''); });
+        var best = null, bestScore = -1;
+        for (var i = 0; i < list.length; i++) {
+          var x = list[i], nl = normTitle(x.l || '');
+          if (!nl) continue;
+          var ts = nl === nt ? 100 : (nl.indexOf(nt) >= 0 || nt.indexOf(nl) >= 0) ? 40 : 0;
+          if (!ts) continue;
+          var q = String(x.qid || x.q || '').toLowerCase();
+          var isSeries = /tvseries|tvminiseries|tvspecial/.test(q) || /tv series|tv mini/.test(q);
+          var isMovie = /movie|short/.test(q) || /movie|short/.test(q);
+          if (wantSeries ? !isSeries : !isMovie) { if (!(nl === nt && !q)) continue; }
+          var score = ts + ((wantSeries ? isSeries : isMovie) ? 50 : 0);
+          if (x.y && year) { var dy = Math.abs(+x.y - +year); score += dy === 0 ? 40 : dy <= 1 ? 25 : dy <= 2 ? 10 : -dy * 3; }
+          if (score > bestScore) { bestScore = score; best = x; }
+        }
+        if (best && bestScore >= 100) return best.id;
+      }
+      return null;
+    }
+    async function resolveImdb(loc, meta) {
+      var cacheKey = loc.type + ':' + loc.id;
+      var map = loadImdbMap(), hit = map[cacheKey];
+      if (hit && hit.imdb && /^tt\d+$/.test(hit.imdb) && Date.now() - (hit.t || 0) < 30 * 864e5) return hit.imdb;
+      var imdb = null;
+      try { imdb = await wikidataImdb(loc); } catch (e) {}
+      if (!imdb && meta && meta.title) { try { imdb = await imdbSuggest(meta.title, meta.year, loc.type); } catch (e) {} }
+      if (imdb) { map[cacheKey] = { imdb: imdb, t: Date.now() }; saveImdbMap(map); }
+      return imdb;
+    }
+
+    // ---- subtitle sources for embed ----
+    async function fetchOsList(imdb, loc) {
+      var id = loc.type === 'movie' ? imdb : (imdb + ':' + loc.season + ':' + loc.episode);
+      var kind = loc.type === 'movie' ? 'movie' : 'series';
+      var url = 'https://opensubtitles-v3.strem.io/subtitles/' + kind + '/' + id + '.json';
+      var res = await gmFetch(url, { binary: false, timeout: 15000, retries: 1, headers: { Accept: 'application/json' } });
+      var data;
+      try { data = JSON.parse(resToText(res)); } catch (e) { throw new Error('字幕接口返回了无法解析的数据'); }
+      return (data && Array.isArray(data.subtitles)) ? data.subtitles : [];
+    }
+    async function fetchTsdbItems(loc, lang) {
+      var bn = loc.type === 'movie' ? ('movie/' + loc.id) : ('tv/' + loc.id + '/season/' + loc.season + '/episode/' + loc.episode);
+      var url = 'https://api.thesubtitledb.org/v1/by-tmdb/' + bn + '?limit=100&lang=' + encodeURIComponent(lang);
+      var res = await gmFetch(url, { binary: false, timeout: 12000, retries: 1, headers: { Accept: 'application/json' } });
+      var data = JSON.parse(resToText(res));
+      return (data && data.subtitles && Array.isArray(data.subtitles.items)) ? data.subtitles.items : [];
+    }
+    async function fetchTsdbEnglishRefs(loc, token, waitMs) {
+      var dur = videoDuration();
+      if (!dur && waitMs > 0) {
+        var t0 = Date.now();
+        while (Date.now() - t0 < waitMs && token === state.runToken) {
+          dur = videoDuration();
+          if (dur) break;
+          await sleep(200);
+        }
+      }
+      if (token !== state.runToken) return [];
+      var items = [];
+      try { items = await fetchTsdbItems(loc, 'en'); } catch (e) { items = []; }
+      if (token !== state.runToken) return [];
+      var ranked = Core.rankTsdbEnglish(items, dur).slice(0, 3);
+      var jobs = ranked.map(async function (item) {
+        try {
+          var u = Core.tsdbFileUrl(item);
+          var res = await gmFetch(u, { timeout: 20000, retries: 1 });
+          var dec = Core.decodeBytes(resToArrayBuffer(res));
+          var cues = Core.parseSubtitle(dec.text);
+          if (cues.length >= 3) return { cues: cues, sub: item, url: u, origin: 'tsdb' };
+        } catch (e) {}
+        return null;
+      });
+      var settled = await Promise.all(jobs);
+      if (token !== state.runToken) return [];
+      return settled.filter(Boolean);
+    }
+    async function fetchOsEnglishRefs(engList, token, maxN) {
+      var picked = (engList || []).slice(0, maxN || 3);
+      if (!picked.length) return [];
+      var jobs = picked.map(async function (sub) {
+        try {
+          var res = await gmFetch(sub.url, { timeout: 20000, retries: 1 });
+          var dec = Core.decodeBytes(resToArrayBuffer(res));
+          var cues = Core.parseSubtitle(dec.text);
+          if (cues.length >= 3) return { cues: cues, sub: sub, url: sub.url, origin: 'os' };
+        } catch (e) {}
+        return null;
+      });
+      var settled = await Promise.all(jobs);
+      if (token !== state.runToken) return [];
+      return settled.filter(Boolean);
+    }
+
+    // ---- panel ----
+    var PANEL_CSS = [
+      '#reelix-subs-panel{position:fixed;top:12px;left:12px;z-index:2147483646;max-width:min(420px,calc(100% - 24px));box-sizing:border-box;padding:10px 12px;border-radius:10px;background:rgba(17,20,24,.92);color:#f4f6f8;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.12);transition:opacity .4s ease;text-align:left;direction:ltr}',
+      '#reelix-subs-panel .rs-head{display:flex;align-items:flex-start;gap:8px}',
+      '#reelix-subs-panel .rs-icon{flex:0 0 auto;width:16px;height:16px;line-height:16px;text-align:center;font-weight:700;margin-top:1px}',
+      '#reelix-subs-panel[data-kind="busy"] .rs-icon{color:#7cc4ff;animation:rs-spin 1.1s linear infinite}',
+      '#reelix-subs-panel[data-kind="ok"] .rs-icon{color:#63d68b}',
+      '#reelix-subs-panel[data-kind="warn"] .rs-icon{color:#f5c451}',
+      '#reelix-subs-panel[data-kind="error"] .rs-icon{color:#ff7b72}',
+      '#reelix-subs-panel .rs-text{flex:1 1 auto;font-weight:600;word-break:break-word}',
+      '#reelix-subs-panel .rs-close{flex:0 0 auto;background:none;border:0;color:#aab3bd;font-size:16px;line-height:16px;cursor:pointer;padding:0 2px;margin:0}',
+      '#reelix-subs-panel .rs-detail{margin-top:4px;color:#b9c2cc;font-size:12px;word-break:break-word}',
+      '#reelix-subs-panel .rs-foot{margin-top:8px}',
+      '#reelix-subs-panel .rs-btn{background:#2b6cb0;color:#fff;border:0;border-radius:6px;padding:4px 12px;font-size:12px;cursor:pointer}',
+      '@keyframes rs-spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}',
+      'video::cue{background:rgba(0,0,0,.72);color:#fff;font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-weight:600;text-shadow:0 1px 2px rgba(0,0,0,.9)}',
+    ].join('\n');
+    function ensurePanel() {
+      if (state.panel && document.body && document.body.contains(state.panel)) return state.panel;
+      if (!document.body) return null;
+      var style = document.getElementById('reelix-subs-panel-style');
+      if (!style) { style = document.createElement('style'); style.id = 'reelix-subs-panel-style'; style.textContent = PANEL_CSS; (document.head || document.documentElement).appendChild(style); }
+      var el = document.createElement('div');
+      el.id = 'reelix-subs-panel';
+      el.setAttribute('role', 'status');
+      el.innerHTML = '<div class="rs-head"><span class="rs-icon"></span><span class="rs-text"></span><button type="button" class="rs-close" title="隐藏" aria-label="隐藏提示">×</button></div><div class="rs-detail"></div><div class="rs-foot"><button type="button" class="rs-btn rs-action" hidden></button></div>';
+      document.body.appendChild(el);
+      state.panel = el;
+      el.querySelector('.rs-close').addEventListener('click', function () { state.panelHidden = true; el.style.display = 'none'; });
+      el.querySelector('.rs-action').addEventListener('click', function () { if (typeof state.action === 'function') { var f = state.action; state.action = null; f(); } });
+      return el;
+    }
+    var ICONS = { busy: '⟳', ok: '✓', warn: '!', error: '✕' };
+    function renderPanel() {
+      var s = state.panelState;
+      if (!s) return;
+      var el = ensurePanel();
+      if (!el) return;
+      if (state.panelHidden) return;
+      if (state.hideTimer) { clearTimeout(state.hideTimer); state.hideTimer = null; }
+      el.style.display = 'block'; el.style.opacity = '1';
+      el.dataset.kind = s.kind;
+      el.querySelector('.rs-icon').textContent = ICONS[s.kind] || '';
+      el.querySelector('.rs-text').textContent = s.text || '';
+      var det = el.querySelector('.rs-detail');
+      var detail = s.detail || '';
+      if (state.quality.info) detail += (detail ? '；' : '') + state.quality.info;
+      det.textContent = detail;
+      det.style.display = detail ? 'block' : 'none';
+      var btn = el.querySelector('.rs-action');
+      if (s.action) { btn.hidden = false; btn.textContent = s.action.label; state.action = s.action.onClick; } else { btn.hidden = true; state.action = null; }
+      if (s.kind === 'ok' || s.kind === 'warn') {
+        state.hideTimer = setTimeout(function () {
+          if (state.panel) {
+            state.panel.style.opacity = '0';
+            setTimeout(function () { if (state.panel && state.panel.style.opacity === '0') state.panel.style.display = 'none'; }, 450);
+          }
+        }, s.kind === 'ok' ? 8000 : 12000);
+      }
+    }
+    function setPanel(kind, text, detail, action) {
+      state.panelState = { kind: kind, text: text, detail: detail || '', action: action || null };
+      if (!document.body) {
+        if (!state._bodyWait) {
+          state._bodyWait = true;
+          var go = function () { state._bodyWait = false; renderPanel(); };
+          if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true }); else setTimeout(go, 60);
+        }
+        return;
+      }
+      renderPanel();
+    }
+    async function waitForBody(ms) { var t0 = Date.now(); while (!document.body && Date.now() - t0 < ms) await sleep(80); return !!document.body; }
+    function hidePanelNow() { if (state.hideTimer) { clearTimeout(state.hideTimer); state.hideTimer = null; } if (state.panel) { state.panel.style.display = 'none'; state.panel.style.opacity = '0'; } }
+    function fmtOff(x) { return (x < 0 ? '-' : '+') + Math.abs(x).toFixed(1) + 's'; }
+
+    // ---- auto quality ----
+    async function applyAutoQuality(v, key) {
+      var speed = await measureSpeed(state.runToken);
+      var host = (location.hostname || '').toLowerCase();
+      var res = null;
+      if (/(^|\.)vidbolt\.(xyz|pro|st)$/i.test(host)) res = await applyVidboltQuality(speed, state.runToken);
+      else if (/(^|\.)vidy\.st$/i.test(host)) res = await applyTextQuality(speed, state.runToken, /^Quality(\s|$)/i);
+      else if (/(^|\.)vidlink\.pro$/i.test(host)) res = await applyTextQuality(speed, state.runToken, /^Quality/i);
+      if (!res || !res.label) { state.quality.info = '画质：由播放器自动调节'; state.quality.appliedKey = key; renderPanel(); return; }
+      var spd = speed > 0 ? ('实测 ' + (speed >= 10 ? speed.toFixed(0) : speed.toFixed(1)) + ' Mbps') : '测速不可用';
+      state.quality.info = '画质：' + res.label + '（' + spd + '）';
+      state.quality.appliedKey = key;
+      renderPanel();
+    }
+    function startQualityMonitor() {
+      setInterval(function () {
+        var v = getVideo();
+        if (!v || v.paused || v.readyState < 2 || !state.parsed) return;
+        var key = state.parsed.key + '|' + (Math.round(v.duration || 0));
+        if (state.quality.appliedKey === key || state.quality.busyKey === key) return;
+        state.quality.busyKey = key;
+        applyAutoQuality(v, key).catch(function () {}).then(function () { if (state.quality.busyKey === key) state.quality.busyKey = ''; });
+      }, 1500);
+    }
+
+    // ---- main job ----
+    async function runEmbedJob(loc) {
+      var token = ++state.runToken;
+      state.running = true;
+      state.activeKey = loc.key;
+      state.lastDoneKey = null;
+      var force = !!state.force;
+      state.force = false;
+      try {
+        await waitForBody(6000);
+        if (token !== state.runToken) return;
+        setPanel('busy', '正在获取影片信息…', '');
+        if (!metaMatches(loc)) {
+          for (var wi = 0; wi < 5 && token === state.runToken && !metaMatches(loc); wi++) { requestMeta(); await sleep(320); }
+        }
+        if (token !== state.runToken) return;
+        var meta = metaMatches(loc) ? state.meta : null;
+
+        var imdb = await resolveImdb(loc, meta);
+        if (token !== state.runToken) return;
+        if (!imdb) throw new Error('无法识别这部影片的 IMDb 编号，暂时无法匹配字幕');
+
+        setPanel('busy', '正在搜索中文字幕…', 'IMDb ' + imdb);
+        var subs = await fetchOsList(imdb, loc);
+        if (token !== state.runToken) return;
+        var zhList = Core.rankChinese(subs);
+        if (!zhList.length) throw new Error('字幕库里暂时没有这部影片的中文字幕');
+
+        var refsPromise = (async function () {
+          try { return await fetchTsdbEnglishRefs(loc, token, 2200); } catch (e) { return []; }
+        })();
+
+        var maxCand = Math.min(zhList.length, 8);
+        var refs = [], refResolved = false;
+        var bestAligned = null, bestFallback = null, evaluated = 0, suspectCount = 0;
+        for (var i = 0; i < maxCand; i++) {
+          if (token !== state.runToken) return;
+          var cand = zhList[i];
+          setPanel('busy', '正在下载并分析中文字幕（' + (i + 1) + '/' + maxCand + '）…', cand.subtitleFileName || '');
+          var cues;
+          try {
+            var res = await gmFetch(cand.url, { timeout: 20000, retries: 1 });
+            var dec = Core.decodeBytes(resToArrayBuffer(res));
+            cues = Core.parseSubtitle(dec.text);
+          } catch (e) { continue; }
+          if (token !== state.runToken) return;
+          if (cues.length < 3) continue;
+          var cname = [cand.subtitleFileName, cand.releaseGroup, cand.movieReleaseName, cand.releaseOther].filter(Boolean).join(' ');
+          var info = Core.analyzeCues(cues, cname, videoDuration());
+          if (info.cjkCues < 3 || info.cjkRatio < 0.3) continue;
+          if (info.mtFlag) suspectCount++;
+          evaluated++;
+          var fb = { cand: cand, cues: cues, info: info, ali: null, score: Core.rankScore(null, info) };
+          if (!bestFallback || fb.score > bestFallback.score) bestFallback = fb;
+          if (!refResolved) {
+            setPanel('busy', '正在获取英文参考字幕…', '');
+            refs = await refsPromise;
+            if (token !== state.runToken) return;
+            if (!refs || !refs.length) {
+              try { refs = await fetchOsEnglishRefs(Core.rankEnglish(subs, zhList), token, 3); } catch (e) { refs = []; }
+            }
+            refResolved = true;
+            if (token !== state.runToken) return;
+          }
+          if (refs.length) {
+            setPanel('busy', '正在对齐时间轴…', cand.subtitleFileName || '');
+            var bestForCand = null;
+            for (var ridx = 0; ridx < refs.length; ridx++) {
+              var ali = null;
+              try { ali = Core.alignSubtitles(refs[ridx].cues, cues, {}); } catch (e) { ali = null; }
+              if (ali && ali.ok && ali.score.hit >= 0.45 && ali.score.iou >= 0.2) {
+                if (!bestForCand || ali.quality > bestForCand.q) bestForCand = { ali: ali, refIdx: ridx, q: ali.quality };
+              }
+            }
+            if (bestForCand) {
+              var entry = { cand: cand, cues: cues, info: info, ali: bestForCand.ali, refIdx: bestForCand.refIdx, score: Core.rankScore(bestForCand.ali, info) };
+              if (!bestAligned || entry.score > bestAligned.score) bestAligned = entry;
+              if (!entry.info.mtFlag && !entry.info.sparse && !entry.info.bilingual && entry.info.script !== 'traditional' && entry.score >= 0.93) break;
+            }
+          } else if (evaluated >= 3) {
+            if (bestFallback && !bestFallback.info.mtFlag && !bestFallback.info.sparse && !bestFallback.info.bilingual && bestFallback.info.script !== 'traditional') break;
+          }
+        }
+        if (token !== state.runToken) return;
+        if (!bestAligned && !bestFallback) throw new Error('下载到的中文字幕都无法解析为有效字幕');
+        if (bestAligned && bestAligned.info.mtFlag && bestFallback && !bestFallback.info.mtFlag) bestAligned = null;
+
+        var chosen, alpha = 1, beta = 0, aligned = false, note = '';
+        if (bestAligned) {
+          chosen = bestAligned; alpha = bestAligned.ali.alpha; beta = bestAligned.ali.beta; aligned = true;
+        } else {
+          chosen = bestFallback;
+          note = refs.length ? '未能可靠对齐时间轴，已按原始时间轴导入' : '未取得英文参考字幕，已按原始时间轴导入';
+        }
+        var refUsed = null;
+        if (aligned && refs[bestAligned.refIdx]) refUsed = refs[bestAligned.refIdx];
+        else if (refs.length) refUsed = refs[0];
+
+        var finalZh = Core.transformCues(chosen.cues, alpha, beta, { stripNonCjk: !!chosen.info.bilingual });
+        if (!finalZh.length) throw new Error('对齐后的字幕内容为空');
+        if (finalZh.length > 20000) throw new Error('生成的字幕条数超过播放器上限（20000 条）');
+        var enCues = (refUsed && refUsed.cues && refUsed.cues.length <= 20000) ? refUsed.cues : [];
+        var merged = Core.combineBilingual(finalZh, enCues);
+        var vtt = Core.buildVtt(merged);
+        if (!vtt || !merged.length) throw new Error('生成的字幕内容为空');
+        if (Core.utf8Length(vtt) > 4 * 1024 * 1024) throw new Error('生成的字幕超过 4 MiB 上限');
+        var fileName = 'reelix-bi-' + Core.hashString(vtt) + '.vtt';
+
+        setPanel('busy', '正在挂载双语字幕轨…', '');
+        var result = await applyEmbedSubtitle(vtt, fileName, token, force);
+        if (token !== state.runToken) return;
+
+        var parts = [];
+        if (chosen.info.mtFlag) parts.push('当前可用候选均疑似机翻，已降级选用；启发式检测不能确认译者来源');
+        else if (suspectCount) parts.push('已避开 ' + suspectCount + ' 个疑似机翻候选');
+        if (chosen.info.sparse) parts.push('中文字幕条数偏少，可能不完整');
+        if (aligned) {
+          var lastEnd = chosen.cues[chosen.cues.length - 1].e;
+          var offA = alpha * 300 + beta - 300, offB = alpha * lastEnd + beta - lastEnd;
+          var line = '时间轴校正：片头 ' + fmtOff(offA) + ' → 片尾 ' + fmtOff(offB);
+          if (Math.abs(alpha - 1) > 0.0002) line += '（帧率比例 ' + alpha.toFixed(5) + '）';
+          parts.push(line);
+        } else if (note) parts.push(note);
+        if (enCues.length) {
+          parts.push(refUsed && refUsed.origin === 'tsdb' ? '英文轨：已采用播放器同源字幕库英文轨，中英双语同屏' : '英文轨：已下载英文字幕，中英双语同屏');
+        } else {
+          parts.push('未取得英文字幕，仅显示中文');
+        }
+        var langLabel = chosen.info.script === 'traditional' ? '繁体' : '简体';
+        var title = enCues.length
+          ? '双语字幕已就绪（' + langLabel + '中文 + 英文' + (result.already ? '，沿用已挂载字幕' : '') + '）'
+          : '中文字幕已就绪（' + langLabel + (result.already ? '，沿用已挂载字幕' : '') + '）';
+        setPanel(chosen.info.mtFlag || chosen.info.sparse || !enCues.length ? 'warn' : 'ok', title, parts.join('；'));
+        state.lastDoneKey = loc.key;
+      } catch (err) {
+        if (token !== state.runToken) return;
+        var msg = (err && err.message) ? err.message : String(err);
+        setPanel('error', '双语字幕加载失败：' + msg, 'Embed 播放器：可点击重试，或切换其他 Embed 服务器', {
+          label: '重试',
+          onClick: function () { state.panelHidden = false; startJob(false); },
+        });
+        state.lastDoneKey = loc.key;
+      } finally {
+        if (token === state.runToken) { state.running = false; state.activeKey = null; }
+      }
+    }
+
+    function startJob(force) {
+      var loc = state.parsed || locFromMeta(state.meta);
+      if (!loc) return;
+      state.force = !!force;
+      state.panelHidden = false;
+      runEmbedJob(loc);
+    }
+    function enableAuto() {
+      state.auto = true;
+      try { GM_setValue('rsubs:auto', true); } catch (e) {}
+      state.panelHidden = false;
+      if (state.parsed) startJob(false);
+    }
+    function toggleAuto() {
+      state.auto = !state.auto;
+      try { GM_setValue('rsubs:auto', state.auto); } catch (e) {}
+      state.panelHidden = false;
+      if (!state.auto) {
+        state.runToken++; state.running = false; state.activeKey = null;
+        setPanel('warn', '自动双语字幕已关闭', '可在油猴菜单里重新开启', { label: '启用', onClick: enableAuto });
+      } else if (state.parsed) startJob(false);
+    }
+    function onLocationMaybeChanged() {
+      var loc = parseEmbedLocation() || locFromMeta(state.meta);
+      var prevKey = state.parsed && state.parsed.key;
+      var newKey = loc && loc.key;
+      if (newKey === prevKey) return;
+      state.runToken++;
+      state.parsed = loc;
+      state.running = false; state.activeKey = null; state.lastDoneKey = null; state.force = false;
+      state.quality.appliedKey = ''; state.quality.info = '';
+      cleanupEmbedTrack();
+      if (state.hideTimer) { clearTimeout(state.hideTimer); state.hideTimer = null; }
+      if (!loc) { hidePanelNow(); return; }
+      requestMeta();
+      if (state.auto) startJob(false);
+      else setPanel('warn', '自动双语字幕已关闭', '可在油猴菜单里重新开启', { label: '启用', onClick: enableAuto });
+    }
+
+    // ---- boot ----
+    hookMedia();
+    try { uw.addEventListener('message', onPageMessage); } catch (e) { window.addEventListener('message', onPageMessage); }
+    state.parsed = parseEmbedLocation();
+    try {
+      if (typeof GM_registerMenuCommand === 'function') {
+        GM_registerMenuCommand('立即重新同步双语字幕', function () { state.panelHidden = false; startJob(true); });
+        GM_registerMenuCommand('关闭/开启自动双语字幕', function () { toggleAuto(); });
+        GM_registerMenuCommand('清除 IMDb 映射缓存', function () {
+          try { GM_deleteValue('rsubs:imdbMap'); } catch (e) {}
+          setPanel('ok', '已清除 IMDb 映射缓存', '下次加载会重新查询影片编号');
+        });
+      }
+    } catch (e) {}
+    startQualityMonitor();
+    requestMeta();
+    if (state.parsed) startJob(false);
+    else {
+      var waitMetaTries = 0;
+      var waitMeta = setInterval(function () {
+        requestMeta();
+        if (state.parsed || ++waitMetaTries > 40) clearInterval(waitMeta);
+        if (state.parsed && state.auto) { clearInterval(waitMeta); startJob(false); }
+      }, 500);
+    }
+    setInterval(onLocationMaybeChanged, 600);
+  }
+
   // =====================================================================
   //  Entry
   // =====================================================================
   if (IS_REELIX) initReelixTop();
   else if (IS_VIDCORE) initVidcore();
+  else if (IS_EMBED) initEmbed();
 })();
