@@ -2,9 +2,9 @@
 // @name         Reelix 中英双语字幕（自动下载 + 时间轴对齐）
 // @name:en      Reelix Bilingual Subtitles (auto download + timeline sync)
 // @namespace    https://github.com/cheer4u/reelix-bilingual-subs
-// @version      1.0.0
-// @description  在 reelix.ac 观看影片/剧集时，自动下载匹配的中文字幕，与播放器原生英文字幕对齐时间轴后导入 vidcore 播放器，并同时显示中英双语字幕。
-// @description:en  Auto-download matching Chinese subtitles on reelix.ac, align their timeline to the player's native English subtitles (fixes offset and frame-rate drift), import them into the vidcore player, and show Chinese + English subtitles together.
+// @version      1.1.0
+// @description  在 reelix.ac 观看影片/剧集时，自动下载匹配的中文字幕并与英文时间轴对齐后导入 vidcore 播放器，同时显示中英双语字幕；播放器没有英文轨时会自动下载英文字幕、校准时间轴并一并导入。
+// @description:en  Auto-download matching Chinese subtitles on reelix.ac, align their timeline to English subtitles (fixes offset and frame-rate drift), import them into the vidcore player, and show Chinese + English subtitles together. When the player has no English track, an English subtitle is downloaded, aligned and imported as the secondary track too.
 // @author       cheer4u
 // @license      MIT
 // @homepageURL  https://github.com/cheer4u/reelix-bilingual-subs
@@ -40,6 +40,19 @@
     var CJK_G = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
     // Traditional-only characters (used to tell simplified / traditional apart)
     var TRAD_SET = new Set('這個們說對時來國學會為麼樣還進與現實體點兒機開關間題應該讓給書車東門見問長風飛馬魚鳥龍話語誰嗎沒動過從無愛聽寫讀買賣錢頭臉覺總終將單雙邊變認識論證習戰區據處備複製雜誌願聲勢藝樂隊軍農產業員師專餘歡慶賀歲豐滿漢詞彙譯釋義討論壇圖書館電視劇場戲團結組織執後裏發鬥鬧飯餓騎驚驗驟麗黃齊齒龜於'.split(''));
+    // The same characters mapped to simplified forms, so text statistics work on both scripts.
+    var TRAD2SIMP = (function () {
+      var t = '這個們說對時來國學會為麼樣還進與現實體點兒機開關間題應該讓給書車東門見問長風飛馬魚鳥龍話語誰嗎沒動過從無愛聽寫讀買賣錢頭臉覺總終將單雙邊變認識論證習戰區據處備複製雜誌願聲勢藝樂隊軍農產業員師專餘歡慶賀歲豐滿漢詞彙譯釋義討論壇圖書館電視劇場戲團結組織執後裏發鬥鬧飯餓騎驚驗驟麗黃齊齒龜於';
+      var s = '这个们说对时来国学会为么样还进与现实体点儿机开关间题应该让给书车东门见问长风飞马鱼鸟龙话语谁吗没动过从无爱听写读买卖钱头脸觉总终将单双边变认识论证习战区据处备复制杂志愿声势艺乐队军农产业员师专余欢庆贺岁丰满汉词汇译释义讨论坛图书馆电视剧场戏团结组织执后里发斗闹饭饿骑惊验骤丽黄齐齿龟于';
+      var o = {};
+      for (var i = 0; i < t.length && i < s.length; i++) o[t[i]] = s[i];
+      return o;
+    })();
+    function toSimp(str) {
+      return String(str || '').replace(/[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g, function (ch) { return TRAD2SIMP[ch] || ch; });
+    }
+    // File names / release groups that explicitly say the subtitle is machine translated.
+    var MT_NAME_RE = /机翻|机器翻译|机译|机器译|ai翻译|ai译|gpt|chatgpt|deepl|machine[-_. ]?translat|auto[-_. ]?translat|mtrans/i;
 
     // ---------- time & subtitle parsing ----------
     function parseTime(str) {
@@ -142,8 +155,13 @@
     }
 
     // ---------- subtitle analysis & candidate ranking ----------
-    function analyzeCues(cues, fileName) {
+    // Estimate how likely a Chinese subtitle is machine-translated.
+    // Signals: trailing sentence punctuation (。，) which human subtitle translators drop, literal
+    // translations of "Okay/Yes/a/an/will" (好的 / 是的 / 一个 / 将), missing ellipsis/particles,
+    // half-width punctuation next to Chinese, and explicit "机翻/AI translated" labels in the name.
+    function analyzeCues(cues, fileName, duration) {
       var cjkCues = 0, cjkChars = 0, tradChars = 0, mixedCues = 0, totalCues = cues.length;
+      var mtEndP = 0, mtEndC = 0, mtHaode = 0, mtShide = 0, mtYige = 0, mtJiang = 0, mtPart = 0, mtEll = 0, halfPunct = 0;
       for (var i = 0; i < cues.length; i++) {
         var t = cues[i].text || '';
         var cjk = t.match(CJK_G);
@@ -155,6 +173,17 @@
         var latinWords = (t.match(/[A-Za-z]{2,}(?:['’][A-Za-z]+)?/g) || []).length;
         var pureLatinLine = lines.some(function (l) { return !CJK_RE.test(l) && /[A-Za-z]{3,}\s+[A-Za-z]{2,}/.test(l); });
         if (pureLatinLine || latinWords >= 3) mixedCues++;
+
+        var nt = toSimp(t).trim();
+        if (/[。．]\s*$/.test(nt)) mtEndP++;
+        if (/[，,]\s*$/.test(nt)) mtEndC++;
+        mtHaode += (nt.match(/好的/g) || []).length;
+        mtShide += (nt.match(/是的/g) || []).length;
+        mtYige += (nt.match(/一个/g) || []).length;
+        mtJiang += (nt.match(/将/g) || []).length;
+        mtPart += (nt.match(/[啊吧呢嘛哦啦呀诶喂哼嗯唉咯喽哇喔噢]/g) || []).length;
+        mtEll += (nt.match(/…|\.\.\./g) || []).length;
+        if (/[\u4e00-\u9fff][,;:!?]/.test(nt)) halfPunct++;
       }
       var tradRatio = cjkChars ? tradChars / cjkChars : 0;
       var mixedRatio = cjkCues ? mixedCues / cjkCues : 0;
@@ -162,11 +191,39 @@
       var script = tradRatio > 0.06 ? 'traditional' : 'simplified';
       var bilingual = nameHintBilingual || mixedRatio > 0.5;
       var bonus = bilingual ? -0.15 : (script === 'traditional' ? 0 : 0.06);
+
+      var rate = function (n) { return cjkChars ? n / cjkChars * 1000 : 0; };
+      var endPRatio = cjkCues ? mtEndP / cjkCues : 0;
+      var endCRatio = cjkCues ? mtEndC / cjkCues : 0;
+      var halfRatio = cjkCues ? halfPunct / cjkCues : 0;
+      var rHaode = rate(mtHaode), rShide = rate(mtShide), rYige = rate(mtYige), rJiang = rate(mtJiang);
+      var rPart = rate(mtPart), rEll = rate(mtEll);
+      var mtScore = 0, mtReasons = [];
+      if (endPRatio > 0.06) { mtScore += (endPRatio - 0.03) * 14; mtReasons.push('endPeriod'); }
+      if (endCRatio > 0.08) { mtScore += (endCRatio - 0.05) * 6; mtReasons.push('endComma'); }
+      if (rHaode > 1.6) { mtScore += (rHaode - 1.4) * 0.8; mtReasons.push('haode'); }
+      if (rShide > 1.2) { mtScore += (rShide - 1.0) * 0.6; mtReasons.push('shide'); }
+      if (rYige > 3.0) { mtScore += (rYige - 2.8) * 1.0; mtReasons.push('yige'); }
+      if (rJiang > 1.0) { mtScore += (rJiang - 0.8) * 0.5; mtReasons.push('jiang'); }
+      if (cjkChars > 400 && rEll < 3.5) { mtScore += (3.5 - rEll) * 0.25; mtReasons.push('noEllipsis'); }
+      if (cjkChars > 400 && rPart < 8) { mtScore += (8 - rPart) * 0.25; mtReasons.push('fewParticles'); }
+      if (cjkChars > 400 && halfRatio > 0.08) { mtScore += (halfRatio - 0.05) * 8; mtReasons.push('halfPunct'); }
+      var nameMt = MT_NAME_RE.test(toSimp(fileName || ''));
+      if (nameMt) mtReasons.push('name');
+      // Style alone is inconclusive; require enough dialogue and several signals.
+      var mtFlag = nameMt || (cjkCues >= 100 && cjkChars >= 1000 && mtReasons.length >= 2 && mtScore >= 3.5);
+
+      // Incomplete subtitle: far too few cues for the runtime of the video.
+      var sparse = false;
+      if (duration && duration > 900 && cjkCues / (duration / 60) < 2.2) sparse = true;
+
       return {
         totalCues: totalCues, cjkCues: cjkCues, cjkChars: cjkChars,
         cjkRatio: totalCues ? cjkCues / totalCues : 0,
         tradRatio: tradRatio, mixedRatio: mixedRatio,
         script: script, bilingual: bilingual, bonus: bonus,
+        mtScore: mtScore, mtFlag: mtFlag, mtReasons: mtReasons, sparse: sparse,
+        mtStats: { endP: endPRatio, endC: endCRatio, haode: rHaode, shide: rShide, yige: rYige, jiang: rJiang, part: rPart, ell: rEll, half: halfRatio },
       };
     }
 
@@ -177,23 +234,68 @@
         if (!s || !s.url) return;
         var lang = String(s.lang || '').toLowerCase();
         if (!/^zh/.test(lang)) return;
-        arr.push({ s: s, idx: idx, g: Object.prototype.hasOwnProperty.call(groups, lang) ? groups[lang] : 4 });
+        var metadata = [s.subtitleFileName, s.releaseGroup, s.movieReleaseName, s.releaseOther].filter(Boolean).join(' ');
+        arr.push({ s: s, idx: idx, mt: MT_NAME_RE.test(toSimp(metadata)) ? 1 : 0, g: Object.prototype.hasOwnProperty.call(groups, lang) ? groups[lang] : 4 });
       });
       function hint(s) {
-        var n = String(s.subtitleFileName || '') + ' ' + String(s.releaseGroup || '');
+        var n = String(s.subtitleFileName || '') + ' ' + String(s.releaseGroup || '') + ' ' + String(s.movieReleaseName || '');
         var h = 0;
+        if (MT_NAME_RE.test(toSimp(n))) h += 30;
+        if (/telesync|hdts|camrip|hdcam|hd-cam/i.test(n)) h += 6;
         if (/chs[&.+]eng|eng[&.+]chs|bilingual|中英|双语/i.test(n)) h += 10;
         if (/(^|[^a-z])(cht|zh[-_]?tw|tc|big5|traditional)([^a-z]|$)/i.test(n)) h += 2;
         return h;
       }
-      arr.sort(function (a, b) { return (a.g - b.g) || (hint(a.s) - hint(b.s)) || (a.idx - b.idx); });
+      arr.sort(function (a, b) { return (a.mt - b.mt) || (a.g - b.g) || (hint(a.s) - hint(b.s)) || (a.idx - b.idx); });
+      return arr.map(function (x) { return x.s; });
+    }
+
+    // Rank English candidates: prefer releases whose name/group tokens match the top Chinese candidates,
+    // skip forced-only tracks, and slightly prefer non-SDH subtitles for on-screen display.
+    function rankEnglish(subs, zhList) {
+      var STOP = { srt: 1, vtt: 1, sub: 1, subs: 1, subrip: 1, eng: 1, chs: 1, cht: 1, chi: 1, zho: 1, www: 1, com: 1, net: 1, org: 1, mkv: 1, mp4: 1 };
+      function tokens(s) {
+        return String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(function (t) { return t.length >= 3 && !STOP[t]; });
+      }
+      var weights = {};
+      function addTokens(s, w) {
+        tokens(s).forEach(function (t) { if (!(weights[t] >= w)) weights[t] = w; });
+      }
+      var zhW = [1.0, 0.85, 0.7, 0.6, 0.5];
+      (zhList || []).slice(0, zhW.length).forEach(function (z, zi) {
+        if (!z) return;
+        var w = zhW[zi];
+        addTokens(z.subtitleFileName || '', w);
+        addTokens(z.movieReleaseName || '', w * 0.6);
+        addTokens(z.releaseGroup || '', w);
+      });
+      var arr = [];
+      (subs || []).forEach(function (s, idx) {
+        if (!s || !s.url) return;
+        var lang = String(s.lang || '').toLowerCase();
+        if (!/^en/.test(lang)) return;
+        var name = String(s.subtitleFileName || '') + ' ' + String(s.movieReleaseName || '') + ' ' + String(s.releaseGroup || '') + ' ' + String(s.releaseOther || '');
+        if (/forced/i.test(name)) return;
+        if (/telesync|hdts|camrip|hdcam|hd-cam/i.test(name)) return;
+        var set = {};
+        tokens(name).forEach(function (t) { set[t] = 1; });
+        var score = 0;
+        for (var t in weights) if (Object.prototype.hasOwnProperty.call(weights, t) && set[t]) score += weights[t];
+        if (/web[-. ]?dl|amzn|blu[-. ]?ray|remux|bdrip/i.test(name)) score += 0.35;
+        else if (/webrip/i.test(name)) score += 0.15;
+        else if (/dvdrip|hdrip/i.test(name)) score -= 0.2;
+        if (/(^|[^a-z])sdh([^a-z]|$)/i.test(name)) score -= 0.35;
+        if (/(^|[^a-z])hi([^a-z]|$)/i.test(name)) score -= 0.1;
+        arr.push({ s: s, idx: idx, score: score });
+      });
+      arr.sort(function (a, b) { return (b.score - a.score) || (a.idx - b.idx); });
       return arr.map(function (x) { return x.s; });
     }
 
     function rankScore(ali, info) {
       var s = 0;
       if (ali && ali.ok) s = 0.65 * ali.score.hit + 0.35 * ali.score.iou;
-      return s + (info ? info.bonus : 0);
+      return s + (info ? info.bonus - (info.mtFlag ? 2 : 0) - (info.sparse ? 0.2 : 0) : 0);
     }
 
     // ---------- alignment ----------
@@ -417,6 +519,7 @@
       hashString: hashString,
       analyzeCues: analyzeCues,
       rankChinese: rankChinese,
+      rankEnglish: rankEnglish,
       rankScore: rankScore,
       alignSubtitles: alignSubtitles,
       transformCues: transformCues,
@@ -954,30 +1057,24 @@
       return null;
     }
 
-    function nameTokens(s) {
-      return new Set(String(s || '').toLowerCase().split(/[^a-z0-9]+/).filter(function (t) { return t.length >= 3; }));
-    }
-    async function fetchOsEnglishReference(subs, topZh, token) {
-      var eng = (subs || []).filter(function (s) { return s && s.url && /^en/i.test(String(s.lang || '')); });
-      if (!eng.length) return null;
-      var zt = nameTokens((topZh && topZh.subtitleFileName) || '');
-      function score(s) {
-        var n = nameTokens((s.subtitleFileName || '') + ' ' + (s.movieReleaseName || '') + ' ' + (s.releaseGroup || ''));
-        var c = 0;
-        zt.forEach(function (t) { if (n.has(t)) c++; });
-        return c;
-      }
-      eng.sort(function (a, b) { return score(b) - score(a); });
-      for (var i = 0; i < eng.length && i < 2; i++) {
-        if (token !== state.runToken) return null;
+    // Download up to maxN English reference candidates (in parallel). The subtitles are used both as the
+    // alignment reference for Chinese and — when the player has no native English track — as the
+    // secondary subtitle imported into the player.
+    async function fetchOsEnglishRefs(engList, token, maxN) {
+      var picked = (engList || []).slice(0, maxN || 3);
+      if (!picked.length) return [];
+      var jobs = picked.map(async function (sub) {
         try {
-          var res = await gmFetch(eng[i].url, { timeout: 20000, retries: 1 });
+          var res = await gmFetch(sub.url, { timeout: 20000, retries: 1 });
           var dec = Core.decodeBytes(resToArrayBuffer(res));
           var cues = Core.parseSubtitle(dec.text);
-          if (cues.length >= 3) return { cues: cues, url: eng[i].url, origin: 'os' };
+          if (cues.length >= 3) return { cues: cues, sub: sub, url: sub.url, origin: 'os' };
         } catch (e) {}
-      }
-      return null;
+        return null;
+      });
+      var settled = await Promise.all(jobs);
+      if (token !== state.runToken) return [];
+      return settled.filter(Boolean);
     }
 
     // ---- player UI automation ----
@@ -1055,6 +1152,54 @@
       }
       return null;
     }
+    function isEnglishish(s) { return /^english\b/i.test(String(s || '').trim()); }
+    // Find a native English track listed in the player's CC menu (imported rows are excluded).
+    function pickNativeEnglish(root) {
+      if (!root) return null;
+      var btns = root.querySelectorAll('button.ui-language');
+      var fallback = null;
+      for (var i = 0; i < btns.length; i++) {
+        var b = btns[i];
+        try { if (b.closest && b.closest('.ui-import-row')) continue; } catch (e) {}
+        var title = (b.getAttribute('title') || '').trim();
+        var aria = (b.getAttribute('aria-label') || '').trim();
+        if (!isEnglishish(title) && !isEnglishish(aria)) continue;
+        if (/forced/i.test(title + ' ' + aria)) { if (!fallback) fallback = b; continue; }
+        return b;
+      }
+      return fallback;
+    }
+    // Open the CC root menu and wait until the player's own track list has settled.
+    async function waitForRootWithTracks() {
+      var m = await goMenuRoot();
+      var t0 = Date.now();
+      while (Date.now() - t0 < 5000) {
+        m = getMenu();
+        if (!m) m = await goMenuRoot();
+        if (!m) return null;
+        if (pickNativeEnglish(m)) return m;
+        if (!/Checking for more subtitles/i.test(m.textContent || '')) return m;
+        await sleep(200);
+      }
+      return await goMenuRoot();
+    }
+    // CC root -> Customize subtitles -> Secondary language (requires a Primary track to be active).
+    async function openSecondaryMenu() {
+      await goMenuRoot();
+      var m = getMenu();
+      if (!m) return null;
+      var cust = m.querySelector('button[aria-label="Customize"], button[data-open="Customize subtitles"]');
+      if (!cust) return null;
+      try { cust.click(); } catch (e) {}
+      if (!(await waitFor(function () { return menuLabel() === 'Customize subtitles'; }, 2500))) return null;
+      m = getMenu();
+      if (!m) return null;
+      var secBtn = m.querySelector('button[aria-label="Secondary language"]');
+      if (!secBtn || secBtn.disabled) return null;
+      try { secBtn.click(); } catch (e) {}
+      if (!(await waitFor(function () { return menuLabel() === 'Secondary language'; }, 2500))) return null;
+      return getMenu();
+    }
     async function ensureImportedPrimary(fileName) {
       for (var attempt = 0; attempt < 3; attempt++) {
         await goMenuRoot();
@@ -1075,53 +1220,116 @@
       }
       return false;
     }
+    // Select the player's own English track as the Secondary language.
     async function ensureEnglishSecondary() {
-      await goMenuRoot();
-      var m = getMenu();
+      var m = await openSecondaryMenu();
       if (!m) return false;
-      if (findSecondaryEnglish(m)) return true;
-      var cust = m.querySelector('button[aria-label="Customize"], button[data-open="Customize subtitles"]');
-      if (!cust) return false;
-      try { cust.click(); } catch (e) {}
-      if (!(await waitFor(function () { return menuLabel() === 'Customize subtitles'; }, 2500))) return false;
-      m = getMenu();
-      if (!m) return false;
-      var secBtn = m.querySelector('button[aria-label="Secondary language"]');
-      if (!secBtn) return false;
-      var cur = ((secBtn.querySelector('bdi') || {}).textContent || '').trim();
-      if (/^english\b/i.test(cur)) { await goMenuRoot(); return true; }
-      try { secBtn.click(); } catch (e) {}
-      if (!(await waitFor(function () { return menuLabel() === 'Secondary language'; }, 2500))) return false;
-      m = getMenu();
-      if (!m) return false;
+      if (findSecondaryEnglish(m)) { await goMenuRoot(); return true; }
       var en = m.querySelector('button[aria-label="English"]');
       if (!en) {
-        var list = m.querySelectorAll('.ui-tracks button.ui-language');
+        var list = m.querySelectorAll('button.ui-language');
+        var alt = null;
         for (var i = 0; i < list.length; i++) {
-          var t = (list[i].getAttribute('title') || list[i].textContent || '').trim();
-          if (/^english\b/i.test(t)) { en = list[i]; break; }
+          var b = list[i];
+          try { if (b.closest && b.closest('.ui-import-row')) continue; } catch (e) {}
+          var t = (b.getAttribute('title') || b.getAttribute('aria-label') || '').trim();
+          if (!isEnglishish(t)) continue;
+          if (/forced/i.test(t)) { if (!alt) alt = b; continue; }
+          en = b; break;
         }
+        if (!en) en = alt;
       }
-      if (!en) { await goMenuRoot(); return false; }
+      if (!en || en.disabled) { await goMenuRoot(); return false; }
       if (en.getAttribute('aria-pressed') === 'true') { await goMenuRoot(); return true; }
       try { en.click(); } catch (e) {}
       await waitFor(function () { return !getMenu(); }, 2500);
       await sleep(250);
       await goMenuRoot();
-      var ok = !!findSecondaryEnglish(getMenu());
-      return ok;
+      // verify: the root menu lists native tracks with ", in use as secondary" in aria-label
+      return !!findSecondaryEnglish(getMenu());
+    }
+
+    // Inspect (and optionally activate) an imported subtitle in the Secondary slot.
+    // Returns 'active' | 'inactive' | 'missing' | 'menu'.
+    async function checkSecondaryImport(fileName, doSelect) {
+      for (var attempt = 0; attempt < 3; attempt++) {
+        var m = await openSecondaryMenu();
+        if (!m) { await sleep(220); continue; }
+        var found = findImportRow(m, fileName);
+        if (!found) { await goMenuRoot(); return 'missing'; }
+        if (found.btn.getAttribute('aria-pressed') === 'true') { await goMenuRoot(); return 'active'; }
+        if (!doSelect) { await goMenuRoot(); return 'inactive'; }
+        try { found.btn.click(); } catch (e) {}
+        await waitFor(function () { return !getMenu(); }, 1500);
+        await sleep(260);
+      }
+      await goMenuRoot();
+      return 'menu';
+    }
+
+    // Upload an SRT file through CC root -> Upload subtitles -> Upload to [Primary|Secondary].
+    async function uploadSubtitleViaMenu(fileName, srt, slot) {
+      var want = slot === 'Secondary' ? 'Secondary' : 'Primary';
+      await goMenuRoot();
+      var root = getMenu();
+      var up = root && root.querySelector('button[data-open="Upload subtitles"], button[aria-label="Upload subtitles"]');
+      if (!up) throw new Error('播放器没有提供上传字幕的入口');
+      try { up.click(); } catch (e) {}
+      if (!(await waitFor(function () { var mm = getMenu(); return mm && mm.getAttribute('aria-label') === 'Upload subtitles'; }, 3000))) {
+        throw new Error('未找到字幕上传控件');
+      }
+      var m = getMenu();
+      var grp = m && m.querySelector('[role="group"][aria-label="Upload to"]');
+      if (grp) {
+        var btns = grp.querySelectorAll('button');
+        for (var i = 0; i < btns.length; i++) {
+          if ((btns[i].textContent || '').trim().toLowerCase() === want.toLowerCase()) {
+            if (btns[i].getAttribute('aria-pressed') !== 'true') { try { btns[i].click(); } catch (e) {} await sleep(300); }
+            break;
+          }
+        }
+      }
+      if (want === 'Secondary') {
+        await waitFor(function () {
+          var mm = getMenu();
+          return !mm || mm.querySelector('input[type=file][aria-label="Subtitle file"]') || /Choose primary subtitles first/i.test(mm.textContent || '');
+        }, 1500);
+        var mChk = getMenu();
+        if (mChk && /Choose primary subtitles first/i.test(mChk.textContent || '')) {
+          throw new Error('需要先导入中文字幕才能上传英文字幕');
+        }
+      }
+      var mm1 = getMenu();
+      var inp = mm1 && mm1.querySelector('input[type=file][aria-label="Subtitle file"]');
+      if (!inp) throw new Error('未找到字幕上传控件');
+      var dt = new DataTransfer();
+      dt.items.add(new File([srt], fileName, { type: 'application/x-subrip' }));
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      var t0 = Date.now(), closed = false, errText = '';
+      while (Date.now() - t0 < 30000) {
+        await sleep(200);
+        var mm2 = getMenu();
+        if (!mm2) { closed = true; break; }
+        var al = mm2.querySelector('[role="alert"]');
+        if (al && (al.textContent || '').trim()) { errText = al.textContent.trim(); break; }
+      }
+      if (errText) throw new Error('播放器拒绝了这个字幕文件：' + errText);
+      if (!closed) throw new Error('导入字幕超时，请点击重试');
     }
 
     async function applyToPlayer(fileName, srt, opts) {
       opts = opts || {};
       var token = opts.token;
-      var api = { already: false, uploaded: false, english: false };
+      var api = { already: false, uploaded: false, english: 'none', enReused: false, enUploaded: false, enError: '' };
       var ready = await waitFor(ccButton, 15000, 200);
       if (!ready) throw new Error('播放器界面尚未就绪，请稍后重试');
       if (token !== state.runToken) return api;
-      var root = await goMenuRoot();
+      var root = await waitForRootWithTracks();
       if (!root) throw new Error('无法打开播放器的字幕菜单');
+      if (token !== state.runToken) return api;
 
+      var hasNativeEn = !!pickNativeEnglish(root);
       var already = false;
       if (!opts.force) {
         var existing = findImportRow(root, fileName);
@@ -1130,50 +1338,44 @@
       if (already) {
         api.already = true;
       } else {
-        var up = root.querySelector('button[data-open="Upload subtitles"], button[aria-label="Upload subtitles"]');
-        if (!up) throw new Error('播放器没有提供上传字幕的入口');
-        try { up.click(); } catch (e) {}
-        var input = await waitFor(function () {
-          var mm = getMenu();
-          if (!mm || mm.getAttribute('aria-label') !== 'Upload subtitles') return null;
-          return mm.querySelector('input[type=file][aria-label="Subtitle file"]');
-        }, 3000);
-        if (!input) throw new Error('未找到字幕上传控件');
-        // make sure the upload target is the Primary slot
-        var mm0 = getMenu();
-        var grp = mm0 && mm0.querySelector('[role="group"][aria-label="Upload to"]');
-        if (grp) {
-          var pbtns = grp.querySelectorAll('button');
-          for (var i = 0; i < pbtns.length; i++) {
-            if (/^primary$/i.test((pbtns[i].textContent || '').trim())) {
-              if (pbtns[i].getAttribute('aria-pressed') !== 'true') { try { pbtns[i].click(); } catch (e) {} await sleep(280); }
-              break;
-            }
-          }
-        }
-        var mm1 = getMenu();
-        var inp = mm1 && mm1.querySelector('input[type=file][aria-label="Subtitle file"]');
-        if (!inp) throw new Error('字幕上传控件已消失');
-        var dt = new DataTransfer();
-        dt.items.add(new File([srt], fileName, { type: 'application/x-subrip' }));
-        inp.files = dt.files;
-        inp.dispatchEvent(new Event('change', { bubbles: true }));
-        var t0 = Date.now(), closed = false, errText = '';
-        while (Date.now() - t0 < 30000) {
-          await sleep(200);
-          var mm2 = getMenu();
-          if (!mm2) { closed = true; break; }
-          var al = mm2.querySelector('[role="alert"]');
-          if (al && (al.textContent || '').trim()) { errText = al.textContent.trim(); break; }
-        }
-        if (errText) throw new Error('播放器拒绝了这个字幕文件：' + errText);
-        if (!closed) throw new Error('导入字幕超时，请点击重试');
+        await uploadSubtitleViaMenu(fileName, srt, 'Primary');
         api.uploaded = true;
         var okPrimary = await ensureImportedPrimary(fileName);
         if (!okPrimary) throw new Error('字幕上传后没有在播放器中生效');
       }
       if (token !== state.runToken) return api;
-      api.english = await ensureEnglishSecondary();
+
+      // English subtitles: use the player's native English track when there is one;
+      // otherwise import the downloaded (aligned) English SRT into the Secondary slot.
+      var nativeOk = false;
+      if (hasNativeEn) {
+        try { nativeOk = await ensureEnglishSecondary(); } catch (e) { nativeOk = false; }
+      }
+      if (nativeOk) {
+        api.english = 'native';
+      } else if (opts.en && opts.en.srt) {
+        try {
+          var enName = opts.en.fileName;
+          var st = 'missing';
+          if (!opts.force) {
+            st = await checkSecondaryImport(enName, false);
+            if (st === 'inactive') st = await checkSecondaryImport(enName, true);
+          }
+          if (st === 'active') {
+            api.enReused = true;
+          } else {
+            await uploadSubtitleViaMenu(enName, opts.en.srt, 'Secondary');
+            api.enUploaded = true;
+            var st2 = await checkSecondaryImport(enName, true);
+            if (st2 !== 'active') throw new Error('英文字幕上传后没有在播放器中生效');
+          }
+          api.english = 'imported';
+        } catch (e) {
+          api.english = 'none';
+          api.enError = (e && e.message) ? e.message : String(e);
+        }
+      }
+      if (token !== state.runToken) return api;
       await closeMenuSoft();
       return api;
     }
@@ -1209,17 +1411,24 @@
         var zhList = Core.rankChinese(subs);
         if (!zhList.length) throw new Error('字幕库里暂时没有这部影片的中文字幕');
 
-        // start looking for the player's native reference subtitles while candidates download
-        var refPromise = (async function () {
-          var r = null;
-          try { r = await fetchNativeEnglish(token); } catch (e) {}
-          if (!r) { try { r = await fetchOsEnglishReference(subs, zhList[0], token); } catch (e) {} }
-          return r;
+        // Look for the player's native English subtitles and, in parallel, download OpenSubtitles
+        // English candidates (reference for alignment, and the Secondary track when the player has no English track).
+        var nativeRefPromise = (async function () {
+          try { return await fetchNativeEnglish(token); } catch (e) { return null; }
+        })();
+        var osRefsPromise = (async function () {
+          try {
+            var enList = Core.rankEnglish(subs, zhList);
+            return await fetchOsEnglishRefs(enList, token, 3);
+          } catch (e) { return []; }
         })();
 
         var maxCand = Math.min(zhList.length, 8);
-        var ref = null, refResolved = false;
+        var refs = [], refResolved = false;
         var bestAligned = null, bestFallback = null, evaluated = 0;
+        var suspectCount = 0;
+        var video = document.querySelector('video');
+        var videoDuration = video && isFinite(video.duration) ? video.duration : 0;
         for (var i = 0; i < maxCand; i++) {
           if (token !== state.runToken) return;
           var cand = zhList[i];
@@ -1232,33 +1441,51 @@
           } catch (e) { continue; }
           if (token !== state.runToken) return;
           if (cues.length < 3) continue;
-          var info = Core.analyzeCues(cues, cand.subtitleFileName || '');
+          var candidateName = [cand.subtitleFileName, cand.releaseGroup, cand.movieReleaseName, cand.releaseOther].filter(Boolean).join(' ');
+          var info = Core.analyzeCues(cues, candidateName, videoDuration);
           if (info.cjkCues < 3 || info.cjkRatio < 0.3) continue;   // not Chinese, or broken encoding
+          if (info.mtFlag) suspectCount++;
           evaluated++;
           var fb = { cand: cand, cues: cues, info: info, ali: null, score: Core.rankScore(null, info) };
           if (!bestFallback || fb.score > bestFallback.score) bestFallback = fb;
 
           if (!refResolved) {
-            setPanel('busy', '正在获取英文字幕时间轴…', '');
-            ref = await refPromise;
-            refResolved = true;
+            setPanel('busy', '正在获取英文字幕并准备时间轴…', '');
+            var nat = await nativeRefPromise;
             if (token !== state.runToken) return;
+            if (nat && nat.cues && nat.cues.length >= 3) {
+              refs = [{ cues: nat.cues, sub: null, origin: 'native', url: nat.url }];
+            } else {
+              refs = await osRefsPromise;
+              if (token !== state.runToken) return;
+            }
+            refResolved = true;
           }
-          if (ref && ref.cues && ref.cues.length >= 3) {
+          if (refs.length) {
             setPanel('busy', '正在对齐时间轴…', cand.subtitleFileName || '');
-            var ali = null;
-            try { ali = Core.alignSubtitles(ref.cues, cues, {}); } catch (e) { ali = null; }
-            if (ali && ali.ok && ali.score.hit >= 0.45 && ali.score.iou >= 0.2) {
-              var entry = { cand: cand, cues: cues, info: info, ali: ali, score: Core.rankScore(ali, info) };
+            // Try every English reference for this Chinese candidate and keep the best alignment;
+            // the reference with the best alignment wins across candidates.
+            var bestForCand = null;
+            for (var ridx = 0; ridx < refs.length; ridx++) {
+              var ali = null;
+              try { ali = Core.alignSubtitles(refs[ridx].cues, cues, {}); } catch (e) { ali = null; }
+              if (ali && ali.ok && ali.score.hit >= 0.45 && ali.score.iou >= 0.2) {
+                if (!bestForCand || ali.quality > bestForCand.q) bestForCand = { ali: ali, refIdx: ridx, q: ali.quality };
+              }
+            }
+            if (bestForCand) {
+              var entry = { cand: cand, cues: cues, info: info, ali: bestForCand.ali, refIdx: bestForCand.refIdx, score: Core.rankScore(bestForCand.ali, info) };
               if (!bestAligned || entry.score > bestAligned.score) bestAligned = entry;
-              if (!entry.info.bilingual && entry.info.script !== 'traditional' && entry.score >= 0.93) break;
+              if (!entry.info.mtFlag && !entry.info.sparse && !entry.info.bilingual && entry.info.script !== 'traditional' && entry.score >= 0.93) break;
             }
           } else if (evaluated >= 3) {
-            if (bestFallback && !bestFallback.info.bilingual && bestFallback.info.script !== 'traditional') break;
+            if (bestFallback && !bestFallback.info.mtFlag && !bestFallback.info.sparse && !bestFallback.info.bilingual && bestFallback.info.script !== 'traditional') break;
           }
         }
         if (token !== state.runToken) return;
         if (!bestAligned && !bestFallback) throw new Error('下载到的中文字幕都无法解析为有效字幕');
+        // Prefer a usable, unflagged translation even if a suspicious candidate aligns better.
+        if (bestAligned && bestAligned.info.mtFlag && bestFallback && !bestFallback.info.mtFlag) bestAligned = null;
 
         var chosen, alpha = 1, beta = 0, aligned = false, note = '';
         if (bestAligned) {
@@ -1268,8 +1495,11 @@
           aligned = true;
         } else {
           chosen = bestFallback;
-          note = (ref && ref.cues && ref.cues.length >= 3) ? '未能可靠对齐时间轴，已按原始时间轴导入' : '未取得英文参考字幕，已按原始时间轴导入';
+          note = refs.length ? '未能可靠对齐时间轴，已按原始时间轴导入' : '未取得英文参考字幕，已按原始时间轴导入';
         }
+        var refUsed = null;
+        if (aligned && bestAligned.refIdx < refs.length) refUsed = refs[bestAligned.refIdx];
+        else if (refs.length) refUsed = refs[0];
 
         var finalCues = Core.transformCues(chosen.cues, alpha, beta, { stripNonCjk: !!chosen.info.bilingual });
         if (!finalCues.length) throw new Error('对齐后的字幕内容为空');
@@ -1279,23 +1509,56 @@
         if (Core.utf8Length(srt) > 2 * 1024 * 1024) throw new Error('生成的字幕超过播放器 2 MiB 上限');
         var fileName = 'reelix-zh-' + Core.hashString(srt) + '.srt';
 
+        // English payload: only imported into the player when it has no native English track.
+        var enPayload = null;
+        if (refUsed && refUsed.cues && refUsed.cues.length >= 3 && refUsed.cues.length <= 20000) {
+          var enSrt = Core.buildSrt(refUsed.cues);
+          if (enSrt && Core.utf8Length(enSrt) <= 2 * 1024 * 1024) {
+            enPayload = { fileName: 'reelix-en-' + Core.hashString(enSrt) + '.srt', srt: enSrt, origin: refUsed.origin };
+          }
+        }
+
         setPanel('busy', '正在导入播放器…', '');
-        var result = await applyToPlayer(fileName, srt, { force: force, token: token });
+        var result = await applyToPlayer(fileName, srt, { force: force, token: token, en: enPayload });
         if (token !== state.runToken) return;
 
-        var summary = '';
+        var parts = [];
+        if (chosen.info.mtFlag) parts.push('当前可用候选均疑似机翻，已降级选用；启发式检测不能确认译者来源');
+        else if (suspectCount) parts.push('已避开 ' + suspectCount + ' 个疑似机翻候选');
+        if (chosen.info.sparse) parts.push('中文字幕条数偏少，可能不完整');
         if (aligned) {
           var lastEnd = chosen.cues[chosen.cues.length - 1].e;
           var offA = alpha * 300 + beta - 300;
           var offB = alpha * lastEnd + beta - lastEnd;
-          summary = '时间轴校正：片头 ' + fmtOff(offA) + ' → 片尾 ' + fmtOff(offB);
-          if (Math.abs(alpha - 1) > 0.0002) summary += '（帧率比例 ' + alpha.toFixed(5) + '）';
+          var line = '时间轴校正：片头 ' + fmtOff(offA) + ' → 片尾 ' + fmtOff(offB);
+          if (Math.abs(alpha - 1) > 0.0002) line += '（帧率比例 ' + alpha.toFixed(5) + '）';
+          parts.push(line);
+        } else if (note) {
+          parts.push(note);
         }
-        if (note) summary += (summary ? '；' : '') + note;
-        if (!result.english) summary += (summary ? '；' : '') + '播放器里没有找到英文轨，仅显示中文';
+        if (result.english === 'imported') {
+          if (refUsed && refUsed.origin === 'native') parts.push('英文轨：已用与视频同源的英文字幕导入为副字幕');
+          else parts.push(aligned ? '英文轨：已下载并导入为副字幕（中文已对齐到该英文轨）' : '英文轨：已下载并导入为副字幕');
+        } else if (result.english === 'none' && !result.enError) {
+          parts.push('字幕库里没有可用的英文字幕，仅显示中文');
+        }
+        if (result.enError) parts.push('英文字幕导入失败：' + result.enError);
         var langLabel = chosen.info.script === 'traditional' ? '繁体' : '简体';
-        var title = '双语字幕已就绪（' + langLabel + '中文' + (result.already ? '，沿用已导入文件' : '') + '）';
-        setPanel('ok', title, summary);
+        var reuse = result.already && result.enReused ? '，沿用已导入文件'
+          : result.already ? '，中文沿用已导入文件'
+          : result.enReused ? '，英文沿用已导入文件' : '';
+        if (result.enError) {
+          setPanel('warn', '中文字幕已就绪，但英文字幕未能导入', parts.join('；'), {
+            label: '重试',
+            onClick: function () { state.panelHidden = false; startJob(true); },
+          });
+        } else {
+          var bilingual = result.english === 'native' || result.english === 'imported';
+          var title = bilingual
+            ? '双语字幕已就绪（' + langLabel + '中文' + (result.english === 'imported' ? ' + 英文' : '') + reuse + '）'
+            : '中文字幕已就绪（' + langLabel + '，未找到英文字幕' + reuse + '）';
+          setPanel(chosen.info.mtFlag || chosen.info.sparse ? 'warn' : 'ok', title, parts.join('；'));
+        }
         state.lastDoneKey = loc.key;
       } catch (err) {
         if (token !== state.runToken) return;
