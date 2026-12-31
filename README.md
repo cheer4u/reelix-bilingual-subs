@@ -1,9 +1,11 @@
 # Reelix 中英双语字幕（Tampermonkey 用户脚本）
 
 [![GitHub](https://img.shields.io/badge/GitHub-cheer4u%2Freelix--bilingual--subs-181717?logo=github)](https://github.com/cheer4u/reelix-bilingual-subs)
+[![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-安装-670000?logo=greasyfork&logoColor=white)](https://greasyfork.org/zh-CN/scripts/613989)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> 在线安装（GitHub Raw）：<https://raw.githubusercontent.com/cheer4u/reelix-bilingual-subs/main/reelix-bilingual-subs.user.js>
+> 在线安装（Greasy Fork，可自动更新）：<https://greasyfork.org/zh-CN/scripts/613989>
+> GitHub Raw 安装：<https://raw.githubusercontent.com/cheer4u/reelix-bilingual-subs/main/reelix-bilingual-subs.user.js>
 
 在 [reelix.ac](https://reelix.ac/) 观看影片或剧集时，自动完成：
 
@@ -19,9 +21,10 @@
 
 1. 浏览器安装 [Tampermonkey](https://www.tampermonkey.net/)（暴力猴等支持 `GM_xmlhttpRequest` 的同类管理器一般也可以）。
 2. 选择一种方式安装脚本：
-   - **在线安装（推荐）**：打开 GitHub Raw 地址
+   - **Greasy Fork 安装（推荐）**：打开脚本页 <https://greasyfork.org/zh-CN/scripts/613989>，点击页面上的「安装此脚本」，Tampermonkey 会弹出安装页，点「安装」即可。后续版本更新可通过 Greasy Fork 自动推送，也可在 Tampermonkey 里点「检查更新」。
+   - **GitHub Raw 安装**：打开
      <https://raw.githubusercontent.com/cheer4u/reelix-bilingual-subs/main/reelix-bilingual-subs.user.js>，
-     Tampermonkey 会自动识别并弹出安装页，点击「安装」即可。后续更新只需在 Tampermonkey 里点「检查更新」。
+     Tampermonkey 会自动识别并弹出安装页，点击「安装」即可。
    - **手动安装**：打开 Tampermonkey 管理面板 → 「添加新脚本」，把 `reelix-bilingual-subs.user.js` 的内容粘贴进去保存；或直接把该文件拖进浏览器。
 3. 脚本头部已包含 `@match`（`reelix.ac`、`www.reelix.ac`、`vidcore.to`）与 `@connect`。
    首次运行时 Tampermonkey 可能弹出「脚本请求跨域访问权限」提示，选择 **始终允许** 即可。
